@@ -50,7 +50,7 @@ export interface AgentDockApi {
     get(): Promise<IpcResult<AppPreferences>>;
     update(patch: AppPreferencesPatch): Promise<IpcResult<AppPreferences>>;
   };
-  terminals: {
+  terminals?: {
     create(request: CreateTerminalRequest): Promise<IpcResult<TerminalSession>>;
     list(): Promise<IpcResult<TerminalSession[]>>;
     rename(request: RenameTerminalRequest): Promise<IpcResult<TerminalSession>>;
@@ -61,7 +61,7 @@ export interface AgentDockApi {
     onExit(listener: (event: TerminalExitEvent) => void): UnsubscribeFn;
     onStatus(listener: (event: TerminalStatusEvent) => void): UnsubscribeFn;
   };
-  agents: {
+  agents?: {
     detectProviders(): Promise<IpcResult<AgentProviderStatus[]>>;
     listSessions(): Promise<IpcResult<AgentSession[]>>;
     launch(config: AgentLaunchConfig): Promise<IpcResult<AgentSession>>;
@@ -69,7 +69,7 @@ export interface AgentDockApi {
     sendInput(sessionId: string, input: string): Promise<IpcResult<void>>;
     onEvent(listener: (event: AgentOutputEvent) => void): UnsubscribeFn;
   };
-  tasks: {
+  tasks?: {
     list(): Promise<IpcResult<TaskRecord[]>>;
     create(input: CreateTaskInput): Promise<IpcResult<TaskRecord>>;
     update(input: UpdateTaskInput): Promise<IpcResult<TaskRecord>>;
@@ -80,14 +80,14 @@ export interface AgentDockApi {
     resubmitWithApproval(taskId: string, editedPrompt: string): Promise<IpcResult<TaskRecord>>;
     onUpdated(listener: (task: TaskRecord) => void): UnsubscribeFn;
   };
-  projects: {
+  projects?: {
     list(): Promise<IpcResult<ProjectMetadata[]>>;
     add(input: AddProjectInput): Promise<IpcResult<ProjectMetadata>>;
     remove(projectId: string): Promise<IpcResult<void>>;
     getGitStatus(projectId: string): Promise<IpcResult<GitWorkingTreeStatus>>;
     createWorktree(input: CreateWorktreeInput): Promise<IpcResult<ProjectWorktreeInfo>>;
   };
-  mcp: {
+  mcp?: {
     checkStatus(): Promise<IpcResult<McpConnectionStatus>>;
     updateConfig(config: Partial<PlaywrightMcpConfig>): Promise<IpcResult<PlaywrightMcpConfig>>;
   };
