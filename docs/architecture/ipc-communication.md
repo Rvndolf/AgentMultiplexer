@@ -1,85 +1,54 @@
 # IPC Communication
 
-Inter-Process Communication (**IPC**) is the only bridge between AgentDock's sandboxed React UI (Renderer) and Node.js backend (Main).
+Inter-Process Communication (**IPC**) is the sole communication boundary between **AgentMultiplexer's** sandboxed React Renderer and privileged Electron Main process.
 
 ---
 
-## 1. Request / Response Pipeline
+## 1. Validated IPC Pattern
 
 ```mermaid
 sequenceDiagram
-    participant View as React View / Store
+    participant UI as Renderer (React / Zustand)
     participant Client as desktopClient.ts
-    participant Preload as preload/api.ts
-    participant Main as registerHandlers.ts
-    participant Val as validation.ts (Zod)
-    participant Service as PreferencesService / Dialog
+    participant Preload as Preload Bridge
+    participant Main as IPC Handler (Main)
+    participant Zod as validation.ts (Zod)
+    participant Svc as Domain Service
 
-    View->>Client: updateSettings(patch)
-    Client->>Preload: window.agentDock.settings.update(patch)
-    Preload->>Main: ipcRenderer.invoke("settings:update", patch)
-    Main->>Val: runValidatedIpc(appPreferencesPatchSchema, rawPatch, handler)
-    alt Invalid payload
-        Val-->>Main: { ok: false, error: { code: "INVALID_IPC_PAYLOAD", ... } }
-        Main-->>Preload: IpcResult (error)
-        Preload-->>Client: IpcResult (error)
-        Client-->>View: Throws Error -> sets store.error banner
-    else Valid payload
-        Val->>Service: preferencesService.update(parsedPatch)
-        Service-->>Val: AppPreferences
-        Val-->>Main: { ok: true, data: AppPreferences }
-        Main-->>Preload: IpcResult (success)
-        Preload-->>Client: IpcResult (success)
-        Client-->>View: Updates store.preferences + saved banner
+    UI->>Client: Action call
+    Client->>Preload: Bridge method
+    Preload->>Main: ipcRenderer.invoke(channel, payload)
+    Main->>Zod: runValidatedIpc(schema, payload, handler)
+    alt Validation fails
+        Zod-->>UI: IpcResult { ok: false, error: INVALID_IPC_PAYLOAD }
+    else Validation succeeds
+        Zod->>Svc: Execute typed service method
+        Svc-->>UI: IpcResult { ok: true, data }
     end
 ```
+
+### Design Invariants
+1. **Strict Zod Schemas**: All incoming payloads are parsed with `.strict()` Zod schemas before any filesystem, dialog, PTY, CLI, or Git call executes.
+2. **Normalized Envelope (`IpcResult<T>`)**: Handlers never throw unhandled rejections across IPC; errors return `{ ok: false, error: { code, message, details? } }`.
+3. **Narrow Preload Surface**: Preload wraps individual channels with typed functions and returns `UnsubscribeFn` cleanup callbacks for event listeners—never exposing `ipcRenderer`.
 
 ---
 
 ## 2. Implemented Phase 1 Channels
 
-Defined in [`src/shared/constants/ipc.ts`](../../src/shared/constants/ipc.ts) and bound in [`src/main/ipc/registerHandlers.ts`](../../src/main/ipc/registerHandlers.ts):
-
-| Channel Constant | String Value | Direction | Input Validation | Response Type |
-| --- | --- | --- | --- | --- |
-| `IPC_CHANNELS.APP_GET_INFO` | `app:get-info` | Renderer -> Main (`invoke`) | `z.undefined()` | `IpcResult<AppInfo>` |
-| `IPC_CHANNELS.DIALOG_SELECT_DIRECTORY` | `dialog:select-directory` | Renderer -> Main (`invoke`) | `selectDirectorySchema` (`{ defaultPath?: string }` strict) + `fs.stat` directory check | `IpcResult<string \| null>` |
-| `IPC_CHANNELS.SETTINGS_GET` | `settings:get` | Renderer -> Main (`invoke`) | None | `IpcResult<AppPreferences>` |
-| `IPC_CHANNELS.SETTINGS_UPDATE` | `settings:update` | Renderer -> Main (`invoke`) | `appPreferencesPatchSchema` (`.strict()`) | `IpcResult<AppPreferences>` |
-
-### Reserved Channel Constants (Not Registered Yet)
-`src/shared/constants/ipc.ts` also defines channel constants for Phases 2–6 (`terminal:*`, `agent:*`, `task:*`, `project:*`, `mcp:*`). None of these handlers are registered in Main or exposed in Preload during Phase 1.
+| Channel | Constant | Validation | Purpose |
+| --- | --- | --- | --- |
+| `app:get-info` | `IPC_CHANNELS.APP_GET_INFO` | `z.undefined()` | Returns app name, version, OS platform/arch, Electron & Node versions |
+| `dialog:select-directory` | `IPC_CHANNELS.DIALOG_SELECT_DIRECTORY` | `selectDirectorySchema` + `fs.stat` directory check | Opens native directory picker |
+| `settings:get` | `IPC_CHANNELS.SETTINGS_GET` | None | Loads `AppPreferences` from `preferences.json` |
+| `settings:update` | `IPC_CHANNELS.SETTINGS_UPDATE` | `appPreferencesPatchSchema` (`.strict()`) | Validates, merges, and atomically saves preferences |
 
 ---
 
-## 3. Standard Error Envelope (`IpcResult<T>`)
+## 3. Planned Channels by Phase (Not Registered in Phase 1)
 
-Defined in [`src/shared/types/common.ts`](../../src/shared/types/common.ts):
-
-```ts
-export type IpcResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; error: IpcError };
-
-export interface IpcError {
-  code: string;
-  message: string;
-  details?: string;
-}
-```
-
-Why this pattern is used:
-1. Electron `ipcMain.handle` serializes thrown errors in a way that can expose raw internal messages or break structured error handling. Returning `IpcResult<T>` keeps error shapes predictable across the preload boundary.
-2. `runValidatedIpc` in `src/main/ipc/validation.ts` catches Zod validation issues (`INVALID_IPC_PAYLOAD`) and handler exceptions (`IPC_HANDLER_ERROR`) in one place.
-3. `desktopClient.ts` unwraps `IpcResult<T>` in the renderer so components and Zustand actions work with clean `Promise<T>` return types while surfacing user-readable error messages.
-
----
-
-## 4. Zod Validation Rules in Phase 1
-
-- `selectDirectorySchema`: `.strict()` object allowing optional `defaultPath` (`string`, trimmed, length 1–1024). Handler additionally verifies `fs.stat(defaultPath).isDirectory()` and falls back to `undefined` if invalid.
-- `appPreferencesPatchSchema`: `.strict()` object rejecting unknown keys, validating:
-  - `terminal.fontSize`: integer `10..28`
-  - `terminal.scrollbackLines`: integer `500..50000`
-  - `terminal.defaultShell`, `terminal.fontFamily`, `defaultWorkingDirectory`, `antigravityCliPath`: non-empty trimmed strings within length bounds
-  - `playwrightMcp.args`: string array (max 32 items, max 512 chars each)
+- **Phase 2 (Terminals)**: `terminal:create`, `terminal:list`, `terminal:rename`, `terminal:kill` (`invoke`); `terminal:write`, `terminal:resize` (`send`, bounds-validated); `terminal:data`, `terminal:exit`, `terminal:status` (Main -> Renderer push).
+- **Phase 3 (Adapters, Accounts, Conversations)**: `agent:detect-providers`, `agent:list-sessions`, `agent:launch`, `agent:stop`, `agent:send-input`, `agent:event`, plus `account:*` and `conversation:discover` / `conversation:resume` channels.
+- **Phase 4 (Orchestrator & Workflows)**: `orchestrator:submit-request`, `orchestrator:approve-plan`, `orchestrator:edit-plan`, `orchestrator:cancel-workflow`, `workflow:list`, `workflow:checkpoint`, `task:resubmit-recovery` (user-approved), plus streaming progress/handoff events.
+- **Phase 5 (Projects & Worktrees)**: `project:list`, `project:add`, `project:remove`, `project:git-status`, `project:create-worktree`, `project:remove-worktree`.
+- **Phase 6 (MCP)**: `mcp:check-status`, `mcp:update-config`, `mcp:discover-tools`, `mcp:set-permissions`.

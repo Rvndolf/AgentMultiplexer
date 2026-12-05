@@ -63,7 +63,7 @@ export function createMainWindow(): BrowserWindow {
     minWidth: 960,
     minHeight: 640,
     backgroundColor: '#0b0d10',
-    title: 'AgentDock',
+    title: 'AgentMultiplexer',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

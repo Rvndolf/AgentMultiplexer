@@ -1,60 +1,67 @@
-# Phase 6 — Playwright MCP
+# Phase 6 — Tool and MCP Integration
 
-**Gate Status**: `NOT STARTED`
+**Status**: `NOT STARTED`
 
 ---
 
 ## 1. Objective
-Integrate **Playwright MCP** as an optional, explicitly permission-gated browser automation capability for supported coding agents without making Playwright a hard requirement for basic terminal or agent usage.
+Provide controlled, permission-gated **Model Context Protocol (MCP)** tool integration—including **Playwright** browser automation, filesystem tools, database tools, and development tools—kept strictly modular and separate from the agent adapter and orchestration layers.
 
 ## 2. Why This Phase Is Necessary
-Web-focused coding tasks benefit from agents inspecting rendered pages, DOM state, and console logs locally, while security requires keeping browser control opt-in per task rather than ambiently enabled.
+Agents often need browser verification, structured filesystem tools, or local dev tools, but MCP must remain an optional tool/context protocol with explicit permissions rather than becoming a hard dependency or granting ambient system access to arbitrary tasks.
 
 ## 3. Features to Implement
-- Configure Playwright MCP server settings (`PlaywrightMcpConfig` already modeled in `AppPreferences`).
-- Probe whether the configured MCP server/command is available and display connection status (`McpConnectionStatus`).
-- Document local Playwright MCP setup for Antigravity (`agy mcp`).
-- Pass Playwright MCP configuration only to agent sessions/tasks where the user explicitly granted permission (`allowPlaywrightMcp: true`).
+- Investigate MCP capabilities across supported CLIs (`agy mcp`, `opencode mcp`, etc.) and stdio/HTTP transports.
+- Configure MCP servers (`PlaywrightMcpConfig` and extensible generic MCP server entries).
+- Connection management, server availability probes, and live connection status display (`McpConnectionStatus`).
+- Tool discovery for connected MCP servers.
+- Explicit permission management (per-task/per-agent opt-in; never expose unrestricted browser or tool control to arbitrary tasks).
+- Connect supported tools to eligible agents with health checks and graceful error handling.
+- Document local setup (including Playwright MCP).
 
 ## 4. Technologies Involved
-- `playwright` / `@playwright/mcp`
-- Antigravity MCP configuration (`agy mcp`) / ACP MCP server wiring
+- `@playwright/mcp` / `playwright`
+- CLI native MCP subcommands (`agy mcp`, `opencode mcp`) and/or MCP client SDK over stdio/HTTP
 
 ## 5. Technical Concepts to Understand
-- Model Context Protocol (MCP) `stdio` transport and tool capability scoping.
-- Principle of least privilege: explicit per-task opt-in vs. global ambient browser access.
-- Graceful degradation when optional tools are unavailable or disabled.
+- Model Context Protocol (MCP) as a tool/context protocol distinct from agent orchestration (`Orchestrator`) and agent execution (`AgentAdapter`).
+- Principle of least privilege and explicit per-task permission scoping.
+- Graceful degradation when optional MCP servers are disabled or unavailable.
 
 ## 6. Expected Architecture
-- `src/main/services/mcp/playwrightMcpService.ts`: Availability probe, config validation, and scoped launch argument builder.
-- `src/main/ipc/mcpHandlers.ts` + `src/preload/api.ts` (`mcp` namespace).
-- `src/renderer/src/features/settings/` & `tasks/` & `agents/`: MCP status indicator, setup docs link/instructions, and per-task browser permission toggle.
+- `src/main/services/mcp/mcpRegistryService.ts`: Server configuration, health checks, tool discovery, and permission evaluator.
+- `src/main/services/mcp/playwrightMcpService.ts`: Playwright-specific configuration and readiness probe.
+- `src/main/ipc/mcpHandlers.ts`, `src/preload/api.ts` (`mcp` namespace).
+- `src/renderer/src/features/settings/` & workflow/task approval UI for explicit MCP tool permissions.
 
 ## 7. Files Likely to Change / Be Created
-- `src/main/services/mcp/*`, `src/main/ipc/mcpHandlers.ts`
-- `src/main/services/agent/antigravityProvider.ts` (scoped MCP pass-through)
-- `src/preload/api.ts`, `src/renderer/src/features/settings/SettingsView.tsx`, `tasks/`, `agents/`
+- `src/shared/types/settings.ts`, `src/shared/types/ipc.ts`
+- `src/main/services/mcp/*`, `src/main/ipc/mcpHandlers.ts`, `src/main/services/agent/*` (scoped MCP pass-through)
+- `src/preload/api.ts`, `src/renderer/src/features/settings/SettingsView.tsx`, `features/chat/`
 
-## 8. Implementation Sequence
-1. Implement `PlaywrightMcpService` availability check without blocking startup.
-2. Wire `mcp:check-status` and `mcp:update-config` IPC handlers.
-3. Enforce explicit `allowPlaywrightMcp` gating in `AgentLaunchConfig` and task execution.
-4. Surface MCP status badge and permission toggle in UI, plus setup documentation.
+## 8. Implementation Sequence (8 Steps)
+1. Investigate MCP specifications and CLI MCP mechanisms (`agy mcp`, `opencode mcp`).
+2. Implement MCP server configuration persistence.
+3. Implement connection management and availability checks.
+4. Discover available tools from configured servers.
+5. Implement explicit per-task/per-agent permission management.
+6. Connect supported tools to eligible agents only when permitted.
+7. Implement error handling and periodic/on-demand health checks.
+8. Test permission boundaries and verify terminals/agents work when MCP is disabled.
 
 ## 9. Testing Requirements
-- Unit tests confirming `allowPlaywrightMcp: false` (default) prevents MCP server attachment even when configured globally.
-- Tests confirming terminals and non-browser agents operate normally when Playwright MCP is disabled or missing.
+- Unit tests confirming unpermitted tasks never receive Playwright/MCP tool access.
+- Integration tests confirming core terminals and workflows run cleanly with MCP disabled or unavailable.
 
 ## 10. Acceptance Criteria
-- Users can configure Playwright MCP, check availability, and view connection status.
-- Setup is documented clearly.
-- Agents can use browser automation only when explicitly permitted; arbitrary tasks do not receive unrestricted browser access.
-- Basic terminal functionality remains unaffected when Playwright is absent/disabled.
+1. Users can configure MCP servers (including Playwright), probe availability, and view connection status.
+2. Setup is documented clearly.
+3. Eligible agents can invoke MCP tools only when explicitly permitted.
+4. Basic terminal and agent functionality remains independent of Playwright/MCP.
 
 ## 11. Potential Engineering Challenges
-- Browser binary downloads/version mismatches in `@playwright/mcp`.
-- Ensuring user confirmation and headless/headed visibility remain transparent.
+- Differences in how each CLI (`agy`, `opencode`, `gemini`) accepts per-session vs. global MCP configs.
+- Ensuring headless vs. headed browser sessions do not orphan Playwright browser processes on cancellation.
 
 ## 12. Dependencies on Previous Phases
-- **Phase 1**: `AppPreferences.playwrightMcp` persistence and Settings UI fields.
-- **Phase 3 & 4**: Agent launch configuration and task permission flags.
+- **Phases 1, 3, 4**: Builds on Settings MCP config schema (Phase 1), `AgentAdapter` launch hooks (Phase 3), and Orchestrator task permissions (Phase 4).

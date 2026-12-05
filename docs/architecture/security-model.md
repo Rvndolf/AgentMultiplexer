@@ -1,71 +1,46 @@
 # Security Model
 
-AgentDock runs arbitrary local shells and coding agents in future phases, so the desktop UI must be strictly isolated from Node.js and the host OS. Phase 1 establishes these security boundaries upfront.
+**AgentMultiplexer** coordinates local terminals, AI coding agents, multiple account contexts, repositories, and MCP tools. Every layer enforces least privilege, explicit user control, and secret isolation.
 
 ---
 
-## 1. Renderer Isolation (`src/main/windows/mainWindow.ts`)
+## 1. Electron Process & Renderer Isolation (Implemented in Phase 1)
 
-`createMainWindow()` configures every `BrowserWindow` with hardened `webPreferences`:
-
-| Setting | Configured Value | Protection Provided |
-| --- | --- | --- |
-| `contextIsolation` | `true` | Separates preload's execution context from renderer page scripts so DOM code cannot tamper with Electron globals. |
-| `nodeIntegration` | `false` | Prevents renderer JavaScript from calling `require('fs')`, `require('child_process')`, or accessing `process`. |
-| `sandbox` | `true` | Runs the renderer inside Chromium's OS-level sandbox with no Node.js environment even inside preload beyond IPC. |
-| `webSecurity` | `true` | Enforces same-origin policy and standard browser security checks. |
-| `allowRunningInsecureContent` | `false` | Blocks mixed insecure content. |
-
----
-
-## 2. Narrow Preload Bridge (`src/preload/`)
-
-- `src/preload/index.ts` uses `contextBridge.exposeInMainWorld('agentDock', createAgentDockApi())`.
-- `src/preload/api.ts` exposes only four methods across two namespaces (`app.getInfo`, `app.selectDirectory`, `settings.get`, `settings.update`).
-- Raw `ipcRenderer`, `EventEmitter`, filesystem helpers, and environment variables are **never** exposed on `window`.
+`createMainWindow()` (`src/main/windows/mainWindow.ts`) enforces:
+- `contextIsolation: true`
+- `nodeIntegration: false`
+- `sandbox: true`
+- `webSecurity: true`
+- `allowRunningInsecureContent: false`
+- Narrow `contextBridge` API (`src/preload/index.ts`, `src/preload/api.ts`) exposing zero Node.js primitives.
+- Navigation & popup blocking (`setWindowOpenHandler(() => ({ action: 'deny' }))`, `will-navigate` guard).
+- Environment-aware Content Security Policy (locked to `script-src 'self'`, `connect-src 'none'`, `object-src 'none'` in production).
+- Electron Fuses in `forge.config.ts` (`RunAsNode: false`, `EnableCookieEncryption: true`, `EnableNodeOptionsEnvironmentVariable: false`, `EnableNodeCliInspectArguments: false`, `EnableEmbeddedAsarIntegrityValidation: true`, `OnlyLoadAppFromAsar: true`).
 
 ---
 
-## 3. Content Security Policy (CSP) & Navigation Guards
+## 2. IPC & Process Spawning Controls
 
-Installed in `src/main/windows/mainWindow.ts`:
-
-1. **Production CSP** (`!MAIN_WINDOW_VITE_DEV_SERVER_URL`):
-   - `default-src 'self'`
-   - `script-src 'self'` (blocks inline scripts and `eval`)
-   - `style-src 'self' 'unsafe-inline'`
-   - `img-src 'self' data:` / `font-src 'self' data:`
-   - `connect-src 'none'` (blocks outbound network requests from the renderer)
-   - `object-src 'none'`, `base-uri 'self'`, `form-action 'none'`, `frame-ancestors 'none'`
-2. **Development CSP** (`MAIN_WINDOW_VITE_DEV_SERVER_URL` active):
-   - Relaxes `script-src` and `connect-src` strictly to `'unsafe-inline'` and `http://localhost:*` / `ws://localhost:*` so Vite React Fast Refresh works, while keeping `object-src 'none'`, `frame-ancestors 'none'`, and external origins blocked.
-3. **Navigation & Popup Blocking**:
-   - `setWindowOpenHandler(() => ({ action: 'deny' }))` prevents `window.open` / `target="_blank"` from spawning uncontrolled windows.
-   - `will-navigate` blocks any navigation outside the active Vite dev server origin (in dev) or any navigation away from the local bundle (in production), logging a warning via `AppLogger`.
+- All IPC arguments are validated with `.strict()` Zod schemas in Main (`src/main/ipc/validation.ts`).
+- **Main owns all process spawning**: Renderer never spawns shells, CLIs, or Git processes directly.
+- Avoid shell string interpolation (`exec`); use parameterized `pty.spawn(shell, args, ...)` (Phase 2) and `execFile(binary, args, ...)` (Phases 3–6) so untrusted prompts or branch names cannot trigger shell injection.
 
 ---
 
-## 4. Input Validation & Safe Persistence
+## 3. Account & Credential Isolation Rules (Phases 3–7)
 
-- Every IPC request accepting parameters passes through `runValidatedIpc()` with `.strict()` Zod schemas (`src/main/ipc/validation.ts`).
-- `DIALOG_SELECT_DIRECTORY` verifies `defaultPath` with `fs.stat` before handing it to `dialog.showOpenDialog`.
-- `JsonStorageRepository` validates persisted data against `appPreferencesSchema` both on read and write, and writes via temp-file + atomic `rename`.
-
----
-
-## 5. Secret & Credential Hygiene
-
-- **No credential extraction**: AgentDock does not read, store, or rotate Antigravity OAuth tokens or external API keys in Phase 1.
-- **Log Redaction (`src/main/services/logging/logger.ts`)**: `redactSensitiveData()` recursively inspects logged context objects (up to depth 5) and replaces any key matching `/(key|token|secret|password|authorization|cookie|credential)/i` with `'[REDACTED]'`.
+1. **No Token Extraction**: Never read, decrypt, copy, or manipulate undocumented CLI OAuth databases or credential caches.
+2. **No Global Env Mutation**: Never mutate global `process.env` to switch accounts; pass isolated environment/profile directories per spawned child process where the CLI officially supports it.
+3. **OS Credential Storage Only If Needed**: If AgentMultiplexer ever stores an explicit API key entered by the user, use OS-backed secure storage (`safeStorage` / OS keychain), never plaintext JSON or renderer storage.
+4. **No Automated Quota Bypass**: Never auto-rotate accounts to circumvent usage limits or rate limits. Account switching during recovery requires explicit user selection.
+5. **Secret Scrubbing**: `AppLogger` (`src/main/services/logging/logger.ts`) redacts credential-like keys recursively; credentials must never enter logs, task history, checkpoints, or cross-agent handoff packages.
 
 ---
 
-## 6. Electron Fuses (`forge.config.ts`)
+## 4. Orchestrator, Repository, and MCP Approval Gates (Phases 4–6)
 
-During `npm run package` / `npm run make`, `@electron-forge/plugin-fuses` locks down the packaged binary:
-- `RunAsNode: false` (prevents `ELECTRON_RUN_AS_NODE` abuse)
-- `EnableCookieEncryption: true`
-- `EnableNodeOptionsEnvironmentVariable: false`
-- `EnableNodeCliInspectArguments: false` (disables `--inspect` debugging in production builds)
-- `EnableEmbeddedAsarIntegrityValidation: true`
-- `OnlyLoadAppFromAsar: true`
+- **Workflow Plan Preview**: Multi-agent workflows present an editable execution plan before running; destructive or externally consequential actions require explicit user approval.
+- **Native Resumption vs. Recovery**: Interrupted task recovery requires explicit user review and approval before resubmission.
+- **Non-Destructive Repositories**: Never auto-commit, reset, or delete user repositories; Git worktree creation/cleanup and destructive Git actions require explicit confirmation (`userConfirmed: true`).
+- **Explicit Tool/MCP Permissions**: MCP servers (such as Playwright) require explicit per-task/per-agent permission rather than ambient browser or filesystem control.
+- **Honest Failure Reporting**: Never claim an operation succeeded or a process stopped without verifying actual runtime state.

@@ -1,4 +1,4 @@
 import { contextBridge } from 'electron';
-import { createAgentDockApi } from './api';
+import { createAgentMultiplexerApi } from './api';
 
-contextBridge.exposeInMainWorld('agentDock', createAgentDockApi());
+contextBridge.exposeInMainWorld('agentMultiplexer', createAgentMultiplexerApi());

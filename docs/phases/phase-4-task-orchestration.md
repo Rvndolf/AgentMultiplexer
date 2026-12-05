@@ -1,65 +1,76 @@
-# Phase 4 — Task Orchestration
+# Phase 4 — Central Orchestrator Chat, Task Orchestration, and Agent Collaboration
 
-**Gate Status**: `NOT STARTED`
+**Status**: `NOT STARTED`
 
 ---
 
 ## 1. Objective
-Implement local task management, capability-aware session routing, execution logging, and user-approved failure recovery so interrupted work preserves full context.
+Deliver **AgentMultiplexer's** primary user experience: the **Central Orchestrator Chat** and **Workflow View**, enabling users to describe multi-agent tasks in natural language, review and edit generated execution plans, dispatch scoped instructions across independent agents (sequentially, in parallel, or mixed DAGs), transfer explicit artifact handoffs, and recover safely via checkpoints and native resumption vs. structured handoffs.
 
 ## 2. Why This Phase Is Necessary
-Developers running multiple agents need structured tracking of what each agent is working on, persisted execution logs, and safe recovery when a process crashes or is interrupted mid-task.
+Managing separate terminals and CLIs manually defeats the purpose of a workspace orchestrator. Building Phase 4 atop Phase 3 adapters ensures the Central Chat acts as a real coordinator over independent workers rather than a disconnected chatbot or merged provider prompt.
 
 ## 3. Features to Implement
-- Create, edit, delete, assign, start, pause (where supported), and cancel tasks (`TaskRecord`).
-- Full status workflow: `backlog`, `queued`, `assigned`, `running`, `waiting`, `completed`, `failed`, `cancelled`.
-- Basic task router that selects an eligible idle/available session matching provider capability and workspace.
-- Task history and live execution log viewer (`TaskExecutionLogEntry`).
-- Failure/interruption recovery generator (`TaskRecoveryContext`) producing an editable recovery prompt containing original task, completed work, current status, relevant logs, outstanding work, and project/branch info—requiring explicit user approval before resubmitting.
+- **Workflow & Task Data Models**: Workflows, tasks (`backlog`, `queued`, `assigned`, `running`, `waiting`, `completed`, `failed`, `cancelled`), dependency graphs, checkpoints, artifact/handoff packages, and approval records.
+- **Orchestrator Service**: Natural-language request parsing, project/agent/skill resolution, ambiguity detection, deterministic MVP workflow planning, and result synthesis.
+- **Central Orchestrator Chat (Primary UI Surface)**: Natural-language prompt input, plan preview/approval cards, progress updates, clarification prompts, sensitive-action approvals, final synthesized report, and follow-up Q&A.
+- **Plan Preview & Editing**: Approve, reject, edit task prompts, reassign agents/accounts, reorder steps, add/remove tasks, toggle parallel vs. sequential execution.
+- **Scoped Instruction & Skill Resolution**: Generate tailored instructions + upstream artifacts per agent; invoke native skills only when adapter-supported, otherwise apply labeled AgentMultiplexer task templates.
+- **Sequential, Parallel & Mixed Execution**: Coordinate `Research -> Implement -> Review` chains, concurrent independent tasks, and multi-branch synthesis.
+- **Workflow View**: Structured list/timeline showing workflow status, tasks, dependencies, parallel lanes, handoffs, waiting/failed states, and approvals.
+- **Checkpointing & Dual Recovery**: Persist secret-free `WorkflowCheckpoint` snapshots; offer **Native Conversation Resumption** (where supported) or **Structured Agent Handoff** (explicitly user-approved, never silently rotating accounts).
 
 ## 4. Technologies Involved
-- TypeScript domain services in Main (`src/main/services/task/`)
-- Atomic JSON persistence (`JsonStorageRepository<TaskRecord[]>`)
-- Zustand task store + React task board/list & recovery review modal
+- Main-process Orchestrator & Workflow Engine (`src/main/services/orchestrator/`, `src/main/services/task/`)
+- Phase 3 `AgentAdapter` registry, `AccountManager`, `ConversationManager`
+- `JsonStorageRepository` (evaluating SQLite if workflow/artifact query needs justify it)
+- React + Zustand UI for Central Chat and Workflow View
 
 ## 5. Technical Concepts to Understand
-- Finite state machines and legal task status transitions.
-- Capability-based routing (without falsely claiming seamless cross-agent live migration).
-- Context preservation and prompt assembly from bounded log tails.
-- Human-in-the-loop approval gates before re-executing failed side-effecting tasks.
+- DAG (Directed Acyclic Graph) dependency scheduling for sequential and parallel tasks.
+- Scoped context engineering vs. naive prompt broadcasting.
+- Provenance-preserving artifact handoffs vs. hidden model state.
+- Human-in-the-loop approval gates and deterministic failure recovery.
 
 ## 6. Expected Architecture
-- `src/main/services/task/taskService.ts`: CRUD, state transitions, JSON persistence.
-- `src/main/services/task/taskRouter.ts`: Matches queued tasks to eligible idle sessions.
-- `src/main/services/task/recoveryBuilder.ts`: Builds `TaskRecoveryContext` on failure/unexpected exit.
-- `src/main/ipc/taskHandlers.ts` + `src/preload/api.ts` (`tasks` namespace).
-- `src/renderer/src/features/tasks/`: Task list/detail drawer, assignment controls, and Recovery Approval panel.
+See [Central Orchestrator Chat & Workflow Architecture](../architecture/orchestrator-architecture.md).
 
 ## 7. Files Likely to Change / Be Created
-- `src/main/services/task/*`, `src/main/ipc/taskHandlers.ts`
-- `src/preload/api.ts`
-- `src/renderer/src/stores/useTaskStore.ts`, `src/renderer/src/features/tasks/*`, `src/renderer/src/features/dashboard/OverviewView.tsx`
+- `src/shared/types/task.ts`, `src/shared/types/orchestrator.ts`, `src/shared/types/ipc.ts`, `src/shared/constants/ipc.ts`
+- `src/main/services/orchestrator/` (`planner.ts`, `orchestratorService.ts`, `instructionBuilder.ts`, `skillResolver.ts`)
+- `src/main/services/task/` (`workflowService.ts`, `artifactManager.ts`, `checkpointService.ts`, `recoveryService.ts`)
+- `src/main/ipc/orchestratorHandlers.ts`, `taskHandlers.ts`, `src/preload/api.ts`
+- `src/renderer/src/stores/useOrchestratorStore.ts`, `useWorkflowStore.ts`
+- `src/renderer/src/features/chat/`, `src/renderer/src/features/workflows/`, `src/renderer/src/components/Sidebar.tsx`
 
-## 8. Implementation Sequence
-1. Implement `TaskService` backed by `JsonStorageRepository`.
-2. Implement `TaskRouter` and `RecoveryBuilder`.
-3. Connect `TaskService` to `AgentSessionManager` lifecycle events so failures capture recovery context automatically.
-4. Expose `tasks` IPC handlers and preload methods.
-5. Build Tasks UI, history log inspector, and approval-gated recovery prompt editor.
+## 8. Implementation Sequence (11 Steps)
+1. Implement workflow, task, checkpoint, artifact, and approval data models.
+2. Implement deterministic orchestration/planning service.
+3. Build the Central Orchestrator Chat UI surface.
+4. Implement plan generation (dependency & parallelism detection).
+5. Implement editable plan preview and user approval flow.
+6. Implement agent/account assignment and scoped prompt generation.
+7. Implement sequential workflow execution (`Research -> Implementation -> Review`).
+8. Implement parallel workflow execution (coordinating with workspace isolation when modifying files).
+9. Implement artifact storage and provenance-tracked handoffs.
+10. Implement live workflow progress, Workflow View, and final chat synthesis.
+11. Implement pause, resume, cancellation (verified against actual process state), checkpointing, native resumption, and user-approved structured handoff recovery.
 
 ## 9. Testing Requirements
-- Unit tests for state transitions, router eligibility rules, and `RecoveryBuilder` output.
-- Integration test simulating agent failure mid-task and verifying recovery requires explicit approval before restart.
+- Sequential workflow tests (`Research -> Implement -> Review`), parallel execution tests (`A || B -> Synthesis`), and mixed DAG tests using deterministic adapter doubles.
+- Failure/checkpoint recovery tests verifying user approval gates, zero credential leakage, and no automatic account rotation.
 
 ## 10. Acceptance Criteria
-- Tasks can be created, edited, deleted, assigned, started, cancelled, and inspected in history.
-- Task router selects eligible configured sessions based on availability and capability.
-- Process failures persist `TaskRecoveryContext` and block automatic resubmission until user approval.
+1. User can enter a multi-agent natural-language request in Orchestrator Chat, inspect/edit the generated plan, and approve execution.
+2. Agents receive separate scoped instructions and retain independent processes and native conversations.
+3. Sequential, parallel, and mixed workflows execute accurately and pass structured artifacts between dependent tasks.
+4. Central Chat synthesizes final results while Workflow View displays live task/dependency/handoff state.
+5. Interrupted or quota-limited tasks persist checkpoints and support explicit user-approved recovery (native resume or structured handoff).
 
 ## 11. Potential Engineering Challenges
-- Keeping task logs bounded so large agent runs don't bloat `tasks.json`.
-- Handling race conditions between user cancellation and asynchronous agent exit events.
+- Preventing concurrent file-editing tasks from colliding before/without Git worktree isolation.
+- Handling ambiguous user requests gracefully without over-prompting for trivial single-agent actions.
+- Keeping cancellation honest (waiting for confirmed OS process termination before marking `cancelled`).
 
 ## 12. Dependencies on Previous Phases
-- **Phase 1**: `JsonStorageRepository`, Zod IPC validation, and `Tasks` navigation section.
-- **Phase 2 & 3**: Associates tasks with `assignedTerminalId` and `assignedAgentSessionId` and observes agent execution outcomes.
+- **Phases 1–3**: Built directly atop hardened IPC/persistence, `TerminalManager`, `AgentAdapter` registry, `AccountProfile`, and `ConversationManager`.

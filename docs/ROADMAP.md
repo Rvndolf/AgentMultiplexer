@@ -1,43 +1,14 @@
-# AgentDock — Development Roadmap
+# AgentMultiplexer — Engineering Roadmap Summary
 
-## Phase 0 — Research and Architecture (Current)
-- **Deliverables**: Environment audit, Electron/node-pty/ACP research, directory structure, shared TypeScript contracts (`src/shared/`), architecture & risk specification (`docs/ARCHITECTURE.md`), roadmap (`docs/ROADMAP.md`).
-- **Status**: Complete (awaiting user approval before Phase 1).
+> Authoritative detailed tracking lives in [`docs/development/roadmap.md`](development/roadmap.md) and [`docs/development/phase-gates.md`](development/phase-gates.md).
 
-## Phase 1 — Desktop Foundation
-- Initialize Electron Forge (`vite-typescript`) + React + Tailwind CSS + Zustand + Lucide + Vitest.
-- Configure hardened `BrowserWindow` (CSP, sandbox, contextIsolation, narrow preload).
-- Build dark-first developer shell with 6 navigation sections (`Overview`, `Terminals`, `Agents`, `Tasks`, `Projects`, `Settings`).
-- Implement `JsonStorageRepository` for persistent `AppPreferences` and Settings view.
-- **Status**: Complete (awaiting user approval before Phase 2).
-- **Gate**: App launches locally, navigation works, IPC validated, preferences persist across restarts.
+## Overview
 
-## Phase 2 — Terminal Multiplexer
-- Integrate `node-pty` in Main (rebuilt via `@electron/rebuild`) and `@xterm/xterm` + `@xterm/addon-fit` in Renderer.
-- Build multi-tab workspace: create, switch without killing background PTYs, rename, clear, resize, working directory picker, process exit/crash handling.
-- **Gate**: Run 4+ concurrent terminals with independent commands, switch tabs with zero output/process loss, kill one safely, handle crashes gracefully.
-
-## Phase 3 — Antigravity Integration
-- Implement `AgentProvider` abstraction and `AntigravityProvider`.
-- Detect `agy` installation & version, launch via ACP (`agy acp` + `@agentclientprotocol/sdk`) or CLI/PTY, stream structured events & errors, stop safely.
-- **Gate**: Launch, monitor, and stop Antigravity sessions cleanly while keeping all other terminal/agent sessions alive.
-
-## Phase 4 — Task Management and Orchestration
-- Build Task Manager (`backlog`, `queued`, `assigned`, `running`, `waiting`, `completed`, `failed`, `cancelled`), basic capability-aware task router, execution log viewer, and failure recovery prompt generator with mandatory user approval.
-- **Gate**: Create/assign/start/cancel tasks, verify state persistence and approval-gated crash recovery.
-
-## Phase 5 — Project and Workspace Management
-- Add/remove local project directories, inspect Git branch & working tree status, launch terminals/tasks scoped to a project, and create optional Git worktrees with explicit confirmation.
-- **Gate**: Multi-project switching, accurate Git status display, safe confirmation-gated worktree creation.
-
-## Phase 6 — Playwright MCP Integration
-- Optional Playwright MCP server config, availability check, status badge, setup guide, and explicit per-task permission gating.
-- **Gate**: Core terminals/agents work with MCP disabled; when enabled, status check and explicit permission enforcement pass.
-
-## Phase 7 — Reliability and Security
-- Structured redacted logging, React error boundaries, runtime IPC schema validation, graceful shutdown/process cleanup, crash recovery, unit/integration/E2E test suite, security audit.
-- **Gate**: All Vitest + Playwright tests pass; zero credential leaks or orphaned processes.
-
-## Phase 8 — Packaging and Release
-- Electron Forge makers for macOS (`.dmg`/`.zip` arm64), Windows, and Linux; app icons, versioning, first-run setup, release notes, GitHub release workflow.
-- **Gate**: Clean packaged binary launches and passes smoke verification.
+- **Phase 1 — Desktop Foundation**: `APPROVED` *(Implemented, verified, and branding-migrated to `AgentMultiplexer`)*
+- **Phase 2 — Terminal Multiplexer**: `READY FOR REVIEW` *(Implemented and verified with `node-pty` + `xterm.js`; awaiting interactive 4-terminal desktop review)*
+- **Phase 3 — Generic Agent Integration, Account Management, and Adapter Architecture**: `NOT STARTED` *(Provider-independent adapters, account isolation, native conversation discovery/resumption for Antigravity, Gemini CLI, OpenCode)*
+- **Phase 4 — Central Orchestrator Chat, Task Orchestration, and Agent Collaboration**: `NOT STARTED` *(Natural-language multi-agent planning, approval, scoped prompts, sequential/parallel execution, handoffs, checkpoints, recovery)*
+- **Phase 5 — Project Management and Workspace Isolation**: `NOT STARTED` *(Multi-repo registration, Git status, optional Git worktrees, workspace mismatch detection)*
+- **Phase 6 — Tool and MCP Integration**: `NOT STARTED` *(MCP config, Playwright and other tool servers, explicit permission gating)*
+- **Phase 7 — Reliability, Security, and Observability**: `NOT STARTED` *(Crash recovery, checkpoints, log redaction, security audits, concurrent workflow E2E tests)*
+- **Phase 8 — Packaging and Release**: `NOT STARTED` *(macOS/Windows/Linux packaging, node-pty unpacking, executable discovery, release docs)*

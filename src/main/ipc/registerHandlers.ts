@@ -8,12 +8,15 @@ import {
   appPreferencesPatchSchema,
   PreferencesService,
 } from '../services/persistence/preferencesService';
+import type { TerminalManager } from '../services/terminal/terminalManager';
+import { registerTerminalHandlers } from './terminalHandlers';
 import { ipcErr, ipcOk, runValidatedIpc, selectDirectorySchema } from './validation';
 
 const logger = rootLogger.child('ipc');
 
 export interface IpcDependencies {
   preferencesService: PreferencesService;
+  terminalManager: TerminalManager;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -89,5 +92,7 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     return result;
   });
 
-  logger.info('Registered Phase 1 IPC handlers');
+  registerTerminalHandlers(deps.terminalManager);
+
+  logger.info('Registered Phase 1 and Phase 2 IPC handlers');
 }

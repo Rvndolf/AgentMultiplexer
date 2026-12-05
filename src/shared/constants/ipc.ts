@@ -1,5 +1,5 @@
 /**
- * Navigation sections in the AgentDock desktop shell.
+ * Navigation sections in the AgentMultiplexer desktop shell.
  */
 export const NAV_SECTIONS = [
   'overview',

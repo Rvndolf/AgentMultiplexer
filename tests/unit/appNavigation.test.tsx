@@ -2,7 +2,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
-  AgentDockApi,
+  AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
@@ -10,9 +10,10 @@ import type {
 } from '@shared/types';
 import { App } from '@renderer/App';
 import { useAppStore } from '@renderer/stores/useAppStore';
+import { useTerminalStore } from '@renderer/stores/useTerminalStore';
 
 const mockAppInfo: AppInfo = {
-  name: 'AgentDock',
+  name: 'AgentMultiplexer',
   version: '0.1.0',
   platform: 'darwin',
   arch: 'arm64',
@@ -41,7 +42,7 @@ const basePreferences: AppPreferences = {
   updatedAt: '2026-12-05T01:00:00.000Z',
 };
 
-describe('AgentDock Phase 1 Shell & Settings', () => {
+describe('AgentMultiplexer Shell & Settings', () => {
   let updateSpy: ReturnType<
     typeof vi.fn<(patch: AppPreferencesPatch) => Promise<IpcResult<AppPreferences>>>
   >;
@@ -57,6 +58,14 @@ describe('AgentDock Phase 1 Shell & Settings', () => {
       settingsSavedMessage: null,
     });
 
+    useTerminalStore.setState({
+      sessions: [],
+      activeTerminalId: null,
+      isCreating: false,
+      error: null,
+      clearNonceById: {},
+    });
+
     updateSpy = vi.fn<(patch: AppPreferencesPatch) => Promise<IpcResult<AppPreferences>>>(
       async (patch) => ({
         ok: true as const,
@@ -70,7 +79,7 @@ describe('AgentDock Phase 1 Shell & Settings', () => {
       }),
     );
 
-    const bridge: AgentDockApi = {
+    const bridge: AgentMultiplexerApi = {
       app: {
         getInfo: vi.fn(async () => ({ ok: true as const, data: mockAppInfo })),
         selectDirectory: vi.fn(async () => ({ ok: true as const, data: '/Users/dev/new-dir' })),
@@ -79,9 +88,20 @@ describe('AgentDock Phase 1 Shell & Settings', () => {
         get: vi.fn(async () => ({ ok: true as const, data: basePreferences })),
         update: updateSpy,
       },
+      terminals: {
+        create: vi.fn(),
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        rename: vi.fn(),
+        write: vi.fn(),
+        resize: vi.fn(),
+        kill: vi.fn(async () => ({ ok: true as const, data: undefined })),
+        onData: () => () => {},
+        onExit: () => () => {},
+        onStatus: () => () => {},
+      },
     };
 
-    window.agentDock = bridge;
+    window.agentMultiplexer = bridge;
   });
 
   it('renders all six navigation sections and switches views cleanly', async () => {
@@ -97,7 +117,7 @@ describe('AgentDock Phase 1 Shell & Settings', () => {
     }
 
     fireEvent.click(within(nav).getByRole('button', { name: /^Terminals/ }));
-    expect(screen.getByText('Terminal Multiplexer')).toBeInTheDocument();
+    expect(screen.getByText('No active terminal sessions')).toBeInTheDocument();
 
     fireEvent.click(within(nav).getByRole('button', { name: /^Settings/ }));
     expect(screen.getByLabelText('Default Working Directory')).toHaveValue('/Users/dev/workspace');
@@ -110,7 +130,7 @@ describe('AgentDock Phase 1 Shell & Settings', () => {
       expect(screen.getByText('Active Terminals')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Settings/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Settings/ }));
 
     const cliInput = screen.getByLabelText('Antigravity CLI Executable');
     fireEvent.change(cliInput, { target: { value: '/opt/homebrew/bin/agy' } });

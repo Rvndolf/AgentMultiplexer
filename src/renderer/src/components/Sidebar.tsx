@@ -37,11 +37,11 @@ export function Sidebar({ activeSection, onSelectSection, appInfo }: SidebarProp
     <aside className="flex h-full w-56 shrink-0 flex-col border-r border-white/[0.07] bg-[#0e1116]">
       <div className="app-drag-region flex h-12 items-center gap-2.5 border-b border-white/[0.06] px-4 pt-2">
         <div className="app-no-drag flex h-6 w-6 items-center justify-center rounded-md border border-sky-400/30 bg-sky-500/15 text-xs font-semibold text-sky-300">
-          AD
+          AM
         </div>
         <div className="app-no-drag flex flex-col">
           <span className="text-xs font-semibold tracking-wide text-zinc-100">
-            AgentDock
+            AgentMultiplexer
           </span>
           <span className="text-[10px] text-zinc-500">Local Workspace</span>
         </div>

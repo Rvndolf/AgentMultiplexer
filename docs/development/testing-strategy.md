@@ -1,34 +1,39 @@
 # Testing Strategy
 
-AgentDock uses a layered testing pyramid designed around Electron's process boundaries.
+**AgentMultiplexer** uses a multi-layer testing strategy covering Electron process isolation, terminal/OS process lifecycle, provider adapters, and sequential/parallel multi-agent orchestration.
 
 ---
 
-## 1. Test Layers
+## 1. Test Pyramid
 
-| Layer | Runner & Environment | Location | Purpose |
-| --- | --- | --- | --- |
-| **Type Safety** | `tsc --noEmit` | Repo-wide | Verifies strict contracts across Main, Preload, Renderer, and Shared |
-| **Unit Tests (Main/Shared)** | Vitest (`node` env) | `tests/unit/*.test.ts` | Tests persistence, Zod IPC validation, log redaction, and future PTY/agent/task services in isolation |
-| **Component Tests (Renderer)** | Vitest (`jsdom` env) + React Testing Library | `tests/unit/*.test.tsx` | Tests React components and Zustand stores against a mocked `window.agentDock` bridge |
-| **Integration / Smoke Tests** | Vitest (`node` env) spawning Electron | `tests/integration/*.test.ts` | Verifies the real built Electron app boots, initializes IPC, and writes `preferences.json` |
-| **End-to-End GUI Tests** *(Planned Phase 6/7)* | Playwright (`_electron`) | `tests/e2e/` | Automates full user flows inside a live Chromium/Electron window |
-
----
-
-## 2. Current Phase 1 Coverage
-
-- `tests/unit/preferencesService.test.ts`: Validates default initialization, cross-restart persistence, corrupt JSON recovery, and Zod range rejection.
-- `tests/unit/ipcValidation.test.ts`: Validates `runValidatedIpc` error envelopes, `selectDirectorySchema`, and `redactSensitiveData`.
-- `tests/unit/appNavigation.test.tsx`: Validates all 6 navigation items, section switching, Settings form binding, and preload bridge save calls.
-- `tests/integration/electronSmoke.test.ts`: Spawns real Electron against `.vite/build/main.cjs` with an isolated `--user-data-dir` and verifies boot logs and persisted `preferences.json`.
+| Layer | Runner / Environment | Scope |
+| --- | --- | --- |
+| **Type Safety** | `tsc --noEmit` | Strict TypeScript contracts across Main, Preload, Renderer, and Shared |
+| **Unit Tests** | Vitest (`node` & `jsdom`) + React Testing Library | Persistence, Zod IPC validation, log redaction, adapters, planner, state transitions, React UI |
+| **Integration Tests** | Vitest spawning real Electron / `node-pty` / temp Git repos | Electron boot + `preferences.json`, real PTY lifecycle, temporary `git worktree` ops |
+| **Workflow Tests** | Vitest + mock/test `AgentAdapter` doubles & controlled CLI runs | Sequential, parallel, mixed DAG, failure checkpoints, native resume vs. handoff |
+| **End-to-End GUI Tests** | Playwright (`_electron`, Phases 6–7) | Full user journeys in a real Chromium/Electron window |
 
 ---
 
-## 3. Rules for Future Phases
+## 2. Sequential & Parallel Multi-Agent Workflow Testing Strategy (Phase 4+)
 
-- **Phase 2 (Terminals)**: Must test spawning real shells via `node-pty` in Main integration tests, resizing, exiting, and verifying process cleanup on kill/shutdown.
-- **Phase 3 (Agents)**: Must unit-test `AntigravityProvider` command construction/ACP message parsing with mocks, plus controlled CLI detection tests.
-- **Phase 4 (Tasks)**: Must test state transitions, capability routing, and recovery prompt generation on process failure.
-- **Phase 5 (Projects)**: Must test Git status parsing against temporary `git init` repos in `os.tmpdir()`—never mutating real user repos.
-- **Phase 6 (Playwright MCP)**: Must verify core terminal/agent functionality works with MCP disabled and that task permissions gate MCP tool usage.
+To verify the Central Orchestrator without flaky LLM dependencies in unit/CI runs while still testing real integrations:
+
+### 2.1 Deterministic Adapter Doubles (Fast CI / Unit Suite)
+- Implement an in-memory `MockAgentAdapter` adhering to the `AgentAdapter` interface with configurable latency, output artifacts, skill support flags, failure injection, and `rate_limited` errors.
+- **Sequential Workflow Tests (`Research -> Implement -> Review`)**:
+  - Verify Task 2 does not start until Task 1 reaches `completed`.
+  - Verify Task 2 receives **only** Task 1's scoped `HandoffPackage` + its own role constraints (not the raw broadcast prompt or unrelated tasks).
+  - Verify Task 3 receives implementation artifacts cleanly and the final chat synthesis summarizes all three outputs with provenance.
+- **Parallel Workflow Tests (`Task A || Task B -> Synthesis Task C`)**:
+  - Verify Tasks A and B run concurrently with distinct session/process IDs.
+  - Verify Task C remains `waiting` until both A and B complete.
+  - Verify concurrent file-modifying tasks require distinct worktrees/isolation paths when Phase 5 is enabled.
+- **Failure, Checkpointing & Recovery Tests**:
+  - Inject process exit / quota failure mid-workflow.
+  - Verify `WorkflowCheckpoint` captures step, logs, branch, and pending actions with zero credentials.
+  - Verify automatic account rotation **does not** occur and recovery requires explicit user action (native resume vs. structured handoff).
+
+### 2.2 Live Controlled Integration Tests (Opt-In Local Verification)
+- Run controlled `agy` (`1.5.25`) and `opencode` (`v2.4.3`) smoke checks against temporary directories to verify installation detection, process stop (`SIGTERM`), and output streaming.

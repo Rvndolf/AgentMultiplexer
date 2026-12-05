@@ -25,7 +25,7 @@ describe('Electron Phase 1 Smoke Launch', () => {
       throw new Error('Built main bundle (.vite/build/main.cjs) is missing. Run npm run package first.');
     }
 
-    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentdock-electron-smoke-'));
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmultiplexer-electron-smoke-'));
     tempDirs.push(userDataDir);
 
     const electronBin = path.join(
@@ -48,7 +48,7 @@ describe('Electron Phase 1 Smoke Launch', () => {
 
       const handleChunk = (chunk: Buffer) => {
         output += chunk.toString('utf8');
-        if (output.includes('AgentDock main process initialized')) {
+        if (output.includes('AgentMultiplexer main process initialized')) {
           clearTimeout(timeout);
           child.kill('SIGTERM');
           resolve(output);
@@ -62,15 +62,15 @@ describe('Electron Phase 1 Smoke Launch', () => {
         reject(err);
       });
       child.on('exit', (code) => {
-        if (!output.includes('AgentDock main process initialized')) {
+        if (!output.includes('AgentMultiplexer main process initialized')) {
           clearTimeout(timeout);
           reject(new Error(`Electron exited prematurely with code ${String(code)}. Output:\n${output}`));
         }
       });
     });
 
-    expect(logs).toContain('Registered Phase 1 IPC handlers');
-    expect(logs).toContain('AgentDock main process initialized');
+    expect(logs).toContain('Registered Phase 1 and Phase 2 IPC handlers');
+    expect(logs).toContain('AgentMultiplexer main process initialized');
 
     const persistedRaw = await fs.readFile(path.join(userDataDir, 'preferences.json'), 'utf8');
     const persisted = JSON.parse(persistedRaw) as {

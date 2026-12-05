@@ -1,12 +1,22 @@
 import { app, BrowserWindow } from 'electron';
+import { IPC_CHANNELS } from '@shared/constants/ipc';
 import { registerIpcHandlers } from './ipc/registerHandlers';
 import { rootLogger } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
+import { TerminalManager } from './services/terminal/terminalManager';
 import { createMainWindow } from './windows/mainWindow';
 
 const logger = rootLogger.child('main');
 
 let mainWindow: BrowserWindow | null = null;
+let terminalManager: TerminalManager | null = null;
+
+function sendToMainWindow<TPayload>(channel: string, payload: TPayload): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+    return;
+  }
+  mainWindow.webContents.send(channel, payload);
+}
 
 async function bootstrap(): Promise<void> {
   const userDataPath = app.getPath('userData');
@@ -15,8 +25,15 @@ async function bootstrap(): Promise<void> {
   // Warm preferences cache before rendering UI.
   await preferencesService.get();
 
+  terminalManager = new TerminalManager(preferencesService, {
+    onData: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_DATA, event),
+    onExit: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_EXIT, event),
+    onStatus: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_STATUS, event),
+  });
+
   registerIpcHandlers({
     preferencesService,
+    terminalManager,
     getMainWindow: () => mainWindow,
   });
 
@@ -25,12 +42,12 @@ async function bootstrap(): Promise<void> {
     mainWindow = null;
   });
 
-  logger.info('AgentDock main process initialized', { userDataPath });
+  logger.info('AgentMultiplexer main process initialized', { userDataPath });
 }
 
 app.whenReady().then(() => {
   void bootstrap().catch((error) => {
-    logger.error('Failed to bootstrap AgentDock main process', {
+    logger.error('Failed to bootstrap AgentMultiplexer main process', {
       error: error instanceof Error ? error.message : String(error),
     });
     app.quit();
@@ -44,6 +61,10 @@ app.whenReady().then(() => {
       });
     }
   });
+});
+
+app.on('before-quit', () => {
+  terminalManager?.disposeAll();
 });
 
 app.on('window-all-closed', () => {

@@ -1,35 +1,44 @@
-# Development Workflow
+# Development Workflow & Mandatory Engineering Rules
 
-This document defines the mandatory engineering rules and workflow for building AgentDock phase by phase.
-
----
-
-## 1. Phase-Gated Delivery Loop
-
-1. **Verify Gate**: Confirm the previous phase is marked `APPROVED` in `docs/development/phase-gates.md`.
-2. **Design & Scope Check**: Review the target phase spec in `docs/phases/` and identify dependencies or risks before writing code.
-3. **Implement Incrementally**:
-   - Define/extend shared contracts in `src/shared/` first.
-   - Implement Main process services (`src/main/services/`) and Zod-validated IPC (`src/main/ipc/`).
-   - Expose narrow typed methods in `src/preload/api.ts`.
-   - Build modular React UI + Zustand state in `src/renderer/src/`.
-4. **Verify**:
-   - Run `npm run typecheck`.
-   - Run `npm test` (and integration/smoke tests).
-   - Run `npm start` / `npm run package` to verify real Electron behavior.
-5. **Document & Audit**:
-   - Update affected `docs/architecture/*`, `docs/phases/*`, `docs/decisions/*`, and `docs/testing/*`.
-   - Update `docs/development/phase-gates.md` to `READY FOR REVIEW` and wait for human sign-off.
+Every phase of **AgentMultiplexer** follows strict phase-gated discipline and honest documentation standards.
 
 ---
 
-## 2. Code Quality Standards
+## 1. Mandatory 26 Engineering Rules
 
-- **Strict TypeScript**: `strict: true`, `noImplicitAny: true`, `noUncheckedIndexedAccess: true`. Avoid `any`; use `unknown`, generics, or discriminated unions.
-- **No Premature Features**: Implement only what belongs to the active phase.
-- **No Duplicated Logic**: Share helpers/components rather than duplicating IPC wrappers, validation, or UI cards.
-- **Security Hygiene**:
-  - Never expose Node.js APIs or raw `ipcRenderer` to the renderer.
-  - Never read, store, log, or rotate user OAuth tokens or API keys.
-  - Validate every IPC payload in Main before executing OS or filesystem work.
-- **Honest Reporting**: Only report tests, builds, or features as passing after executing them on the current codebase and observing all assertions pass.
+1. Implement one phase at a time.
+2. Do not begin the next phase until the current phase passes its acceptance criteria.
+3. Inspect the existing repository before implementing changes.
+4. Understand the current architecture before introducing abstractions.
+5. Do not duplicate existing functionality.
+6. Avoid unnecessary dependencies.
+7. Prefer simple, maintainable implementations.
+8. Do not introduce PostgreSQL or a remote backend for the MVP.
+9. Use local persistence initially.
+10. Evaluate SQLite only when justified.
+11. Keep Electron main-process and renderer responsibilities separate.
+12. Use strict TypeScript types.
+13. Use runtime validation at IPC boundaries.
+14. Add tests for important behavior.
+15. Update documentation when architecture changes.
+16. Record important architectural decisions in ADRs (`docs/decisions/README.md`).
+17. Do not implement future phases prematurely.
+18. Never claim completion without verification.
+19. Do not assume one provider's capabilities apply to another.
+20. Do not bypass provider authentication or authorization.
+21. Do not silently rotate accounts.
+22. Preserve native provider functionality when possible.
+23. Keep all agent integrations behind the adapter boundary.
+24. Keep workflow orchestration independent of specific providers.
+25. Keep the central Orchestrator Chat separate from provider-native conversations.
+26. Preserve existing Phase 1 functionality.
+
+---
+
+## 2. Required Status & Evidence Labeling in Documentation
+
+Every feature in architecture and phase docs must clearly distinguish:
+- **Implementation Status**: `Implemented` | `Partially implemented` | `Planned` | `Not started` | `Investigating` | `Verified` | `Unsupported`
+- **Provider Capability Evidence**: `Officially documented` | `Experimentally verified` | `Proposed` | `Unknown` | `Unsupported`
+
+Experimentally observed CLI behavior (such as cross-account `/resume` visibility) must never be documented as a guaranteed provider contract without official verification.

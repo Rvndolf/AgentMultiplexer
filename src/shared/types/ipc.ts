@@ -38,10 +38,10 @@ import type {
 export type UnsubscribeFn = () => void;
 
 /**
- * Narrow preload bridge API exposed on window.agentDock via contextBridge.
+ * Narrow preload bridge API exposed on window.agentMultiplexer via contextBridge.
  * No raw Node.js primitives, filesystem handles, or credentials are exposed.
  */
-export interface AgentDockApi {
+export interface AgentMultiplexerApi {
   app: {
     getInfo(): Promise<IpcResult<AppInfo>>;
     selectDirectory(defaultPath?: string): Promise<IpcResult<string | null>>;

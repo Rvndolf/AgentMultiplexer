@@ -1,63 +1,73 @@
-# Phase 7 — Reliability and Security
+# Phase 7 — Reliability, Security, and Observability
 
-**Gate Status**: `NOT STARTED`
+**Status**: `NOT STARTED` *(Core security & testing practices apply from Phase 1 onward; Phase 7 performs comprehensive hardening and end-to-end verification)*
 
 ---
 
 ## 1. Objective
-Harden AgentDock for daily local production use through structured file-backed logging, React error boundaries, comprehensive runtime input/config validation, safe shutdown & crash recovery, resource cleanup verification, and an automated unit/integration/E2E test suite.
+Harden **AgentMultiplexer** for reliable daily local operation across concurrent multi-agent workflows, unexpected crashes, restarts, log auditing, and end-to-end security verification.
 
 ## 2. Why This Phase Is Necessary
-Desktop tools that manage long-lived OS processes (`node-pty`, `agy`, `git`) must never leak zombie processes, corrupt local JSON state on unexpected crashes, expose secrets in logs, or leave UI crashes unrecoverable.
+Managing parallel OS processes, multi-account adapters, workflow checkpoints, and repository worktrees creates subtle failure modes (orphaned PIDs, partial state corruption, leaked credentials, stale locks) that must be systematically tested and eliminated before packaging.
 
 ## 3. Features to Implement
-- Persistent rotating structured application logs (`src/main/services/logging/`) with guaranteed secret scrubbing.
-- React error boundaries (`ErrorBoundary`) isolating panel crashes (e.g., terminal pane error doesn't wipe task state).
-- Full runtime IPC and configuration schema validation audit across every channel.
-- Deterministic safe shutdown (`before-quit`, `SIGINT`/`SIGTERM`, renderer crash recovery) and orphaned-process cleanup.
-- Expanded unit, integration, and Playwright `_electron` E2E test suite.
-- Formal security review against Electron security checklist.
+- Persistent application, workflow, task, and checkpoint state reconciliation on startup (detecting tasks left `running` after an ungraceful crash).
+- Process monitoring (`ProcessRegistry` tracking active PTYs, adapters, and MCP child PIDs) and deterministic safe shutdown cleanup.
+- Persistent structured logging with file rotation (`src/main/services/logging/`) and verified secret redaction across logs, checkpoints, and handoffs.
+- React `ErrorBoundary` isolation per workspace surface.
+- Comprehensive security audit of Electron settings, IPC schemas, `execFile`/`pty.spawn` boundaries, and account/credential isolation.
+- Full automated unit, integration, concurrent-workflow, failure-recovery, restart, and Playwright `_electron` E2E test suite.
 
 ## 4. Technologies Involved
-- `vitest`, `@testing-library/react`, `playwright` (`_electron` E2E launcher), `zod`
+- `vitest`, `@testing-library/react`, `playwright` (`_electron` E2E), `zod`
+- Evaluate SQLite (`better-sqlite3`) via `StorageRepository<T>` only if JSON storage hits concurrency/query limits.
 
 ## 5. Technical Concepts to Understand
-- Process groups, signal propagation, and zombie process prevention.
-- React `ErrorBoundary` recovery patterns.
-- Electron security threat modeling (XSS -> Preload escalation, IPC spoofing, path traversal, env leakage).
-- Crash-safe state snapshots and startup reconciliation (marking stale `running` tasks from a crashed prior instance as interrupted/recoverable).
+- Crash-consistent state recovery and startup reconciliation.
+- Process-tree signal propagation across macOS/Windows/Linux.
+- Threat modeling for Electron IPC, preload bridges, and multi-agent artifact handoffs.
 
 ## 6. Expected Architecture
-- Rotating log writer in `src/main/services/logging/`
-- Startup state reconciliation in `TaskService` / `AgentSessionManager`
-- Global `ErrorBoundary` + per-feature boundaries in `src/renderer/src/components/`
-- Automated E2E test suite in `tests/e2e/`
+- Rotating redacted log sink in `src/main/services/logging/`
+- Startup reconciliation pass in `src/main/index.ts` -> `WorkflowService` / `TerminalManager`
+- `ErrorBoundary` components in `src/renderer/src/components/`
+- Complete `tests/e2e/` Playwright suite
 
 ## 7. Files Likely to Change / Be Created
-- `src/main/services/logging/*`, `src/main/index.ts`, `src/main/ipc/*`, `src/main/services/task/*`
+- `src/main/services/logging/*`, `src/main/services/task/*`, `src/main/ipc/*`, `src/main/index.ts`
 - `src/renderer/src/components/ErrorBoundary.tsx`, `src/renderer/src/App.tsx`
 - `tests/unit/*`, `tests/integration/*`, `tests/e2e/*`
 
-## 8. Implementation Sequence
-1. Upgrade `AppLogger` with optional local log file rotation (retaining redaction).
-2. Add startup reconciliation for tasks/sessions interrupted by ungraceful process termination.
-3. Add React `ErrorBoundary` components with reset/reload actions.
-4. Audit every IPC handler, preload method, and Electron `webPreferences` flag.
-5. Add Playwright `_electron` E2E tests and run full regression suite.
+## 8. Implementation Sequence (16 Steps)
+1. Audit/harden persistent application state.
+2. Harden task and workflow recovery.
+3. Implement live process monitoring.
+4. Implement crash recovery & startup reconciliation.
+5. Harden checkpoint persistence.
+6. Implement file-backed structured logging.
+7. Verify comprehensive log redaction.
+8. Audit Electron security (`webPreferences`, CSP, Fuses, navigation).
+9. Audit IPC validation and process spawning (`execFile` / `pty.spawn`).
+10. Audit account and credential isolation (no token extraction, no silent rotation).
+11. Test conversation recovery.
+12. Test native session resumption.
+13. Test structured handoffs.
+14. Test concurrent sequential/parallel workflows.
+15. Test failure recovery & cancellation.
+16. Test application restarts and zero-orphan cleanup.
 
 ## 9. Testing Requirements
-- Complete unit + integration + Playwright E2E test suite passing without skipped assertions.
-- Security tests verifying `nodeIntegration` disabled, invalid IPC payloads rejected, and secret patterns redacted from logs.
+- All Vitest unit, integration, and Playwright `_electron` E2E tests pass with zero skipped assertions.
+- Security tests confirm zero secrets in logs/checkpoints/handoffs and complete renderer isolation.
 
 ## 10. Acceptance Criteria
-- Structured logs contain zero credentials/secrets.
-- Error boundaries contain UI faults cleanly.
-- All PTY and agent child processes terminate on exit without orphans.
-- Unit, integration, and E2E tests pass; security review findings resolved.
+- Crash recovery, checkpointing, and startup reconciliation work reliably across restarts.
+- Zero orphaned PTY, agent, or MCP child processes on exit.
+- Security audit passes with zero credential leaks or unvalidated IPC paths.
 
 ## 11. Potential Engineering Challenges
-- Testing forced crash recovery deterministically in automated CI/local runs.
-- Avoiding log file growth during high-throughput terminal sessions.
+- Ensuring cross-platform process-tree termination works identically on Windows and macOS.
+- Simulating mid-workflow crashes deterministically in E2E tests.
 
 ## 12. Dependencies on Previous Phases
-- **Phases 1–6**: Audits and hardens every subsystem introduced across desktop shell, terminals, agents, tasks, projects, and Playwright MCP.
+- **Phases 1–6**: Hardens and validates every subsystem across the complete application.

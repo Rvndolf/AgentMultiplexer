@@ -8,6 +8,9 @@ export default defineConfig({
       fileName: () => 'main.cjs',
       formats: ['cjs'],
     },
+    rollupOptions: {
+      external: ['node-pty'],
+    },
   },
   resolve: {
     alias: {

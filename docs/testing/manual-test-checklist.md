@@ -1,33 +1,32 @@
 # Phase 1 Manual Test Checklist
 
-Complete this interactive checklist locally before marking Phase 1 `APPROVED` in [`docs/development/phase-gates.md`](../development/phase-gates.md).
+Checklist for verifying the Phase 1 Desktop Foundation of **AgentMultiplexer** *(note: Phase 1 code currently displays `AgentDock` until the minimal pre-Phase-2 branding migration in ADR-010 is applied)*.
 
 ---
 
 ## 1. Startup & Window Launch
 - [ ] Run `npm start` from the repository root.
-- [ ] Confirm the `AgentDock` desktop window opens cleanly with dark background (`#0b0d10`) and no blank screen or console crash.
-- [ ] Confirm macOS traffic-light window controls do not overlap the `AgentDock` sidebar brand header.
+- [ ] Confirm the desktop window opens cleanly with dark background (`#0b0d10`) and no blank screen or console errors.
+- [ ] Confirm macOS traffic-light window controls do not overlap the sidebar brand header.
 
 ## 2. Navigation & Shortcuts
 - [ ] Click each sidebar item (`Overview`, `Terminals`, `Agents`, `Tasks`, `Projects`, `Settings`) and confirm the top bar title and main pane update immediately.
 - [ ] Press `Cmd + 1` through `Cmd + 6` (or `Ctrl + 1` through `Ctrl + 6`) and confirm keyboard navigation switches sections cleanly.
 - [ ] On `Overview`, click **Open Terminals** and **Configure Workspace Preferences** and confirm both navigate to the expected views.
-- [ ] Confirm `Terminals`, `Agents`, `Tasks`, and `Projects` clearly display scoped placeholders for Phases 2–5.
+- [ ] Confirm `Terminals`, `Agents`, `Tasks`, and `Projects` display scoped placeholders for Phases 2–5.
 
 ## 3. Settings & Restart Persistence
 - [ ] Navigate to `Settings`.
-- [ ] Click **Browse** next to **Default Working Directory**, select a valid directory in the native OS picker, and confirm the input updates.
+- [ ] Click **Browse** next to **Default Working Directory**, pick a valid directory in the native OS dialog, and confirm the input updates.
 - [ ] Change **Font Size** (e.g., `14`), toggle **Blink terminal cursor**, and click **Save Preferences**.
 - [ ] Confirm `"Preferences saved locally."` appears with no error banner.
-- [ ] Quit the application completely (`Cmd + Q`), run `npm start` again, open `Settings`, and confirm your saved directory, font size, and cursor blink state persisted.
-- [ ] Navigate to `Overview` and confirm the **Local Environment** panel reflects the updated workspace root and environment metadata.
+- [ ] Quit the application completely (`Cmd + Q` / close window), run `npm start` again, open `Settings`, and confirm saved values persisted.
 
 ## 4. IPC Validation & Security Boundary Check
-- [ ] Open Electron DevTools (`Cmd + Option + I`) in dev mode.
-- [ ] In the DevTools Console, evaluate `typeof window.require` and `typeof window.process` — confirm both are `'undefined'`.
-- [ ] Evaluate `Object.keys(window.agentDock)` — confirm only `['app', 'settings']` are exposed.
-- [ ] Attempt to save an invalid **Font Size** (e.g., `99`) or submit invalid input if testing IPC directly — confirm the app shows a clean error banner rather than crashing.
+- [ ] Open Electron DevTools (`Cmd + Option + I` / `Ctrl + Shift + I`) in dev mode.
+- [ ] In Console, evaluate `typeof window.require` and `typeof window.process` — confirm both are `'undefined'`.
+- [ ] Evaluate `Object.keys(window.agentDock)` (or `window.agentMultiplexer` after ADR-010 migration) — confirm only `['app', 'settings']` are exposed.
+- [ ] Attempt to save an out-of-range **Font Size** (e.g., `99`) — confirm a clean error banner appears rather than a crash.
 
 ## 5. Sign-Off
 - **Tester**: ____________________

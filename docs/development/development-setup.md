@@ -1,19 +1,27 @@
 # Development Setup
 
-This guide documents the verified local development environment for AgentDock on macOS Apple Silicon (`arm64`).
+This guide documents the **AgentMultiplexer** local development environment and cross-platform considerations.
 
 ---
 
-## 1. Verified Prerequisites
+## 1. Inspected Local Environment (macOS Apple Silicon `arm64`)
 
 | Tool | Verified Local Version | Purpose |
 | --- | --- | --- |
+| OS | `Darwin 25.5.0` (`arm64`) | Current local verification environment |
 | Node.js | `v25.2.0` (`arm64`) | Runs Vite, Electron Forge, TypeScript, and Vitest tooling |
-| npm | `11.6.2` | Dependency installation and script execution |
-| Git | `2.50.1 (Apple Git-155)` | Version control (used in Phase 5 for repo/worktree status) |
-| Xcode Command Line Tools | `/Library/Developer/CommandLineTools` | C++ compiler toolchain (required in Phase 2 for `node-pty`) |
-| Python | `3.9.6` | Required by `node-gyp` for native addon builds in Phase 2 |
-| Antigravity CLI (`agy`) | `1.5.24` (`/opt/homebrew/bin/agy`, `arm64`) | Target coding agent CLI (integrated in Phase 3) |
+| npm | `11.6.2` | Package manager |
+| Git | `2.50.1 (Apple Git-155)` | Version control and Phase 5 `git worktree` support |
+| C++ Toolchain | Xcode CLT (`/Library/Developer/CommandLineTools`) + Python `3.9.6` | Required by `node-gyp` for compiling `node-pty` in Phase 2 |
+| Antigravity CLI (`agy`) | `1.5.25` (`/opt/homebrew/bin/agy`, `arm64`) | Target agent adapter (Phase 3) |
+| OpenCode CLI (`opencode`) | `v2.4.3` (`/opt/homebrew/bin/opencode`) | Target agent adapter (Phase 3) |
+| Gemini CLI / Claude Code / Codex | Not installed locally | Planned adapters (must be installed/researched before live testing) |
+
+### Cross-Platform Windows & Linux Compatibility Notes
+Although the Phase 1 verification environment above is macOS `arm64`, **AgentMultiplexer** targets Windows and Linux alongside macOS:
+- **Shell selection**: `createDefaultPreferences()` (`src/main/services/persistence/preferencesService.ts`) already selects `powershell.exe` on `win32` and `process.env.SHELL || '/bin/zsh'` on POSIX.
+- **Phase 2 `node-pty`**: Must account for Windows ConPTY (`winpty` / `conpty`) alongside macOS `forkpty`/`spawn-helper` and Electron Forge Windows/macOS packaging (`MakerSquirrel`, `MakerZIP`).
+- **Path handling**: Always use `path.join` / `path.resolve` rather than POSIX `/` assumptions.
 
 ---
 
@@ -21,34 +29,18 @@ This guide documents the verified local development environment for AgentDock on
 
 | Script | Command | Purpose |
 | --- | --- | --- |
-| `npm start` | `electron-forge start` | Starts Vite dev server + Electron desktop window with hot reload |
-| `npm run package` | `electron-forge package` | Builds `.vite/` production bundles and packages `.app` in `out/` |
-| `npm run make` | `electron-forge make` | Builds distributable archives/installers (Phase 8 focus) |
-| `npm run typecheck` | `tsc --noEmit` | Runs strict TypeScript typechecking across `src/`, `tests/`, and configs |
-| `npm test` | `vitest run` | Executes all unit and integration tests |
-| `npm run test:watch` | `vitest` | Runs Vitest in interactive watch mode |
+| `npm start` | `electron-forge start` | Starts Vite dev server + Electron desktop window with HMR |
+| `npm run package` | `electron-forge package` | Builds `.vite/` production bundles and packages binary in `out/` |
+| `npm run make` | `electron-forge make` | Builds distributable installers/archives (Phase 8 focus) |
+| `npm run typecheck` | `tsc --noEmit` | Strict TypeScript verification |
+| `npm test` | `vitest run` | Runs unit and integration test suites |
+| `npm run test:watch` | `vitest` | Interactive test watch mode |
 
 ---
 
 ## 3. Build Output Layout
 
 `@electron-forge/plugin-vite` builds three targets into `.vite/`:
-- `.vite/build/main.cjs` (from `src/main/index.ts` via `vite.main.config.ts`)
-- `.vite/build/preload.cjs` (from `src/preload/index.ts` via `vite.preload.config.ts`)
-- `.vite/renderer/main_window/` (from `index.html` + `src/renderer/src/main.tsx` via `vite.renderer.config.ts`)
-
----
-
-## 4. Runtime Persistence Location
-
-During Phase 1, application preferences are persisted locally to:
-- `<Electron userData>/preferences.json`
-  - On macOS, default Electron `userData` during `electron-forge start` is typically `~/Library/Application Support/agentdock/preferences.json` (or `AgentDock` when packaged).
-  - Integration smoke tests pass `--user-data-dir=<tempDir>` so test runs never pollute developer preferences.
-
----
-
-## 5. Known Environment Notes
-
-- **Vitest CJS Config Notice**: Running `vitest` prints a non-blocking Vite notice because `vitest.config.ts` uses ESM syntax while `package.json` does not set `"type": "module"`.
-- **macOS Sandbox Note**: Unit tests (`npx vitest run tests/unit`) and `tsc --noEmit` run cleanly inside restricted sandboxes, whereas launching the Chromium/Electron GUI binary (`tests/integration/electronSmoke.test.ts` or `npm start`) requires host macOS window-server/Mach port access.
+- `.vite/build/main.cjs` (`src/main/index.ts` via `vite.main.config.ts`)
+- `.vite/build/preload.cjs` (`src/preload/index.ts` via `vite.preload.config.ts`)
+- `.vite/renderer/main_window/` (`index.html` + `src/renderer/src/main.tsx` via `vite.renderer.config.ts`)

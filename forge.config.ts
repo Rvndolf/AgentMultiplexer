@@ -9,8 +9,22 @@ import { FuseV1Options, FuseVersion } from '@electron/fuses';
 
 const config: ForgeConfig = {
   packagerConfig: {
-    asar: true,
-    name: 'AgentDock',
+    asar: {
+      unpack: '**/node_modules/node-pty/**',
+    },
+    name: 'AgentMultiplexer',
+    ignore: (file: string) => {
+      if (!file) {
+        return false;
+      }
+      if (file.startsWith('/.vite')) {
+        return false;
+      }
+      if (file === '/node_modules' || file.startsWith('/node_modules/node-pty')) {
+        return false;
+      }
+      return true;
+    },
   },
   rebuildConfig: {},
   makers: [

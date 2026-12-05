@@ -73,4 +73,4 @@ export class AppLogger {
   }
 }
 
-export const rootLogger = new AppLogger('agentdock');
+export const rootLogger = new AppLogger('agentmultiplexer');

@@ -5,7 +5,9 @@ import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { OverviewView } from './features/dashboard/OverviewView';
 import { SettingsView } from './features/settings/SettingsView';
+import { TerminalWorkspace } from './features/terminals/TerminalWorkspace';
 import { useAppStore } from './stores/useAppStore';
+import { useTerminalStore } from './stores/useTerminalStore';
 
 export function App() {
   const {
@@ -23,9 +25,20 @@ export function App() {
     browseDirectory,
   } = useAppStore();
 
+  const {
+    sessions,
+    loadSessions,
+    initEventBridge,
+    createTerminal,
+    selectTerminal,
+  } = useTerminalStore();
+
   useEffect(() => {
     void initialize();
-  }, [initialize]);
+    const unsubscribe = initEventBridge();
+    void loadSessions();
+    return unsubscribe;
+  }, [initialize, initEventBridge, loadSessions]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -44,6 +57,15 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setActiveSection]);
 
+  const activeTerminalCount = sessions.filter(
+    (item) => item.status === 'running' || item.status === 'starting',
+  ).length;
+
+  const handleQuickLaunchTerminal = async () => {
+    setActiveSection('terminals');
+    await createTerminal();
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0b0d10] text-zinc-100">
       <Sidebar
@@ -53,7 +75,10 @@ export function App() {
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar activeSection={activeSection} />
+        <TopBar
+          activeSection={activeSection}
+          activeTerminalCount={activeTerminalCount}
+        />
 
         {error && (
           <div
@@ -71,25 +96,45 @@ export function App() {
           </div>
         )}
 
-        <main className="flex-1 overflow-y-auto p-5">
+        <main className="min-h-0 flex-1 overflow-y-auto p-5">
           {isLoading && !preferences ? (
             <div className="text-xs text-zinc-500">Initializing local workspace...</div>
-          ) : activeSection === 'overview' ? (
-            <OverviewView
-              appInfo={appInfo}
-              preferences={preferences}
-              onNavigate={setActiveSection}
-            />
-          ) : activeSection === 'settings' ? (
-            <SettingsView
-              preferences={preferences}
-              isSaving={isSavingSettings}
-              savedMessage={settingsSavedMessage}
-              onSave={updatePreferences}
-              onBrowseDirectory={browseDirectory}
-            />
           ) : (
-            <PhasePlaceholder section={activeSection} />
+            <>
+              <div className={activeSection === 'terminals' ? 'h-full' : 'hidden h-full'}>
+                <TerminalWorkspace
+                  preferences={preferences}
+                  onBrowseDirectory={browseDirectory}
+                />
+              </div>
+
+              {activeSection === 'overview' && (
+                <OverviewView
+                  appInfo={appInfo}
+                  preferences={preferences}
+                  sessions={sessions}
+                  onNavigate={setActiveSection}
+                  onQuickLaunchTerminal={handleQuickLaunchTerminal}
+                  onSelectTerminal={selectTerminal}
+                />
+              )}
+
+              {activeSection === 'settings' && (
+                <SettingsView
+                  preferences={preferences}
+                  isSaving={isSavingSettings}
+                  savedMessage={settingsSavedMessage}
+                  onSave={updatePreferences}
+                  onBrowseDirectory={browseDirectory}
+                />
+              )}
+
+              {activeSection !== 'overview' &&
+                activeSection !== 'terminals' &&
+                activeSection !== 'settings' && (
+                  <PhasePlaceholder section={activeSection} />
+                )}
+            </>
           )}
         </main>
       </div>
