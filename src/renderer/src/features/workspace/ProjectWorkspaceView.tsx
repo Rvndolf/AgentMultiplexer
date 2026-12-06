@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   FileCode2,
   FolderOpen,
@@ -7,7 +8,8 @@ import {
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
-import { useProjectStore } from '../../stores/useProjectStore';
+import type { FileTreeNode } from '@shared/types';
+import { useProjectStore, type WorkspaceViewerTab } from '../../stores/useProjectStore';
 import { CodeViewer } from './CodeViewer';
 import { DiffViewer } from './DiffViewer';
 import { FileTreePanel } from './FileTreePanel';
@@ -44,9 +46,26 @@ export function ProjectWorkspaceView({
     refreshActiveWorkspace,
     openFileTab,
     openDiffTab,
+    updateFileDraft,
+    revertFileDraft,
+    saveFileTab,
+    createEntry,
+    renameEntry,
+    deleteEntry,
     selectTab,
     closeTab,
   } = useProjectStore();
+
+  const [pendingCloseTab, setPendingCloseTab] = useState<WorkspaceViewerTab | null>(null);
+  const [pendingDeleteNode, setPendingDeleteNode] = useState<FileTreeNode | null>(null);
+
+  const handleRequestCloseTab = (tab: WorkspaceViewerTab) => {
+    if (tab.kind === 'file' && tab.isDirty) {
+      setPendingCloseTab(tab);
+      return;
+    }
+    closeTab(tab.id);
+  };
 
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null;
   const activeTab = openTabs.find((tab) => tab.id === activeTabId) ?? null;
@@ -209,9 +228,13 @@ export function ProjectWorkspaceView({
                   selectedFilePath={
                     activeTab?.kind === 'file' ? activeTab.relativePath : null
                   }
+                  gitChanges={gitState?.changes ?? []}
                   includeIgnored={includeIgnored}
                   onToggleDir={(dir) => void toggleDirectory(dir)}
                   onSelectFile={(relPath) => void openFileTab(relPath)}
+                  onCreateEntry={(relPath, kind) => createEntry(relPath, kind)}
+                  onRenameEntry={(oldPath, newPath) => renameEntry(oldPath, newPath)}
+                  onRequestDeleteEntry={(node) => setPendingDeleteNode(node)}
                   onToggleIncludeIgnored={() => void toggleIncludeIgnored()}
                   onRefresh={() => void refreshActiveWorkspace()}
                 />
@@ -250,14 +273,19 @@ export function ProjectWorkspaceView({
                         aria-selected={isActive}
                         onClick={() => selectTab(tab.id)}
                         title={tab.relativePath}
-                        className="max-w-[180px] truncate text-left"
+                        className="flex max-w-[180px] items-center gap-1 truncate text-left"
                       >
-                        {tab.title}
+                        <span className="truncate">{tab.title}</span>
+                        {tab.kind === 'file' && tab.isDirty && (
+                          <span aria-label="Unsaved changes" className="text-amber-400">
+                            ●
+                          </span>
+                        )}
                       </button>
                       <button
                         type="button"
                         aria-label={`Close ${tab.title}`}
-                        onClick={() => closeTab(tab.id)}
+                        onClick={() => handleRequestCloseTab(tab)}
                         className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
                       >
                         <X className="h-3 w-3" />
@@ -271,17 +299,24 @@ export function ProjectWorkspaceView({
             <div className="min-h-0 flex-1">
               {!activeTab ? (
                 <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
-                  <p className="text-zinc-300">Select a file or Git change to preview</p>
+                  <p className="text-zinc-300">Select or create a file to edit</p>
                   <p className="mt-1">
-                    Source files render read-only with syntax highlighting; Git changes open a
-                    unified diff view.
+                    Edit project files directly with Ctrl/Cmd+S saving, or inspect unified Git diffs
+                    from the Changes panel.
                   </p>
                 </div>
               ) : activeTab.kind === 'file' ? (
                 <CodeViewer
                   loading={activeTab.loading}
                   fileResult={activeTab.fileResult}
+                  draftContent={activeTab.draftContent}
+                  isDirty={activeTab.isDirty}
+                  isSaving={activeTab.isSaving}
+                  externalModifiedWhileDirty={activeTab.externalModifiedWhileDirty}
                   error={activeTab.error}
+                  onChangeContent={(content) => updateFileDraft(activeTab.id, content)}
+                  onSave={() => void saveFileTab(activeTab.id)}
+                  onRevert={() => revertFileDraft(activeTab.id)}
                 />
               ) : (
                 <DiffViewer
@@ -292,6 +327,98 @@ export function ProjectWorkspaceView({
               )}
             </div>
           </section>
+        </div>
+      )}
+
+      {pendingCloseTab && pendingCloseTab.kind === 'file' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unsaved changes confirmation"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div className="w-full max-w-sm rounded-lg border border-white/[0.1] bg-[#11141b] p-4 shadow-xl">
+            <h3 className="text-sm font-semibold text-zinc-100">Unsaved Changes</h3>
+            <p className="mt-1.5 text-xs text-zinc-400">
+              <span className="font-mono text-zinc-200">{pendingCloseTab.relativePath}</span> has
+              unsaved edits. Do you want to save before closing?
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingCloseTab(null)}
+                className="rounded border border-white/[0.09] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.06]"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = pendingCloseTab.id;
+                  setPendingCloseTab(null);
+                  closeTab(id);
+                }}
+                className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-200 hover:bg-rose-500/20"
+              >
+                Discard Changes
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = pendingCloseTab.id;
+                  void saveFileTab(id).then((saved) => {
+                    if (saved) {
+                      setPendingCloseTab(null);
+                      closeTab(id);
+                    }
+                  });
+                }}
+                className="rounded bg-sky-500 px-2.5 py-1 text-xs font-medium text-zinc-950 hover:bg-sky-400"
+              >
+                Save & Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteNode && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm delete"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div className="w-full max-w-sm rounded-lg border border-white/[0.1] bg-[#11141b] p-4 shadow-xl">
+            <h3 className="text-sm font-semibold text-zinc-100">
+              Delete {pendingDeleteNode.kind === 'directory' ? 'Folder' : 'File'}?
+            </h3>
+            <p className="mt-1.5 text-xs text-zinc-400">
+              This will permanently remove{' '}
+              <span className="font-mono text-zinc-200">{pendingDeleteNode.relativePath}</span> from
+              disk.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteNode(null)}
+                className="rounded border border-white/[0.09] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.06]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pendingDeleteNode.relativePath;
+                  setPendingDeleteNode(null);
+                  void deleteEntry(target);
+                }}
+                className="rounded bg-rose-500 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-400"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

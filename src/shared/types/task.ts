@@ -1,4 +1,4 @@
-import type { AgentProviderId } from './agent';
+import type { ProviderId } from './agent';
 
 export type TaskStatus =
   | 'backlog'
@@ -35,7 +35,7 @@ export interface TaskRecord {
   title: string;
   description: string;
   projectId: string | null;
-  assignedAgentProvider: AgentProviderId | null;
+  assignedAgentProvider: ProviderId | null;
   assignedAgentSessionId: string | null;
   assignedTerminalId: string | null;
   status: TaskStatus;
@@ -50,7 +50,7 @@ export interface CreateTaskInput {
   title: string;
   description: string;
   projectId?: string | null;
-  preferredProvider?: AgentProviderId | null;
+  preferredProvider?: ProviderId | null;
 }
 
 export interface UpdateTaskInput {

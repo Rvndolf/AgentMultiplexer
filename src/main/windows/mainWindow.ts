@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { BrowserWindow, session } from 'electron';
+import { getPlatformInfo } from '../platform/platformInfo';
 import { rootLogger } from '../services/logging/logger';
 
 const logger = rootLogger.child('window');
@@ -64,7 +65,7 @@ export function createMainWindow(): BrowserWindow {
     minHeight: 640,
     backgroundColor: '#0b0d10',
     title: 'AgentMultiplexer',
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    titleBarStyle: getPlatformInfo().titleBarStyle,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

@@ -12,6 +12,7 @@ import type {
 } from '@shared/types';
 import { App } from '@renderer/App';
 import { useAppStore } from '@renderer/stores/useAppStore';
+import { useAgentStore } from '@renderer/stores/useAgentStore';
 import { useProjectStore } from '@renderer/stores/useProjectStore';
 import { useTerminalStore } from '@renderer/stores/useTerminalStore';
 
@@ -128,9 +129,26 @@ describe('Phase 3A Project Workspace, Explorer, Viewer & Terminal Isolation', ()
     useTerminalStore.setState({
       sessions: [],
       activeTerminalId: null,
+      providerFilter: 'all',
+      layoutMode: 'two-column',
+      previousLayoutMode: 'two-column',
+      panelOrder: [],
+      minimizedIds: [],
+      maximizedId: null,
+      panelWeights: {},
       isCreating: false,
       error: null,
       clearNonceById: {},
+    });
+
+    useAgentStore.setState({
+      providers: [],
+      shells: [],
+      accounts: [],
+      conversations: [],
+      discoveredByProvider: {},
+      isLoading: false,
+      error: null,
     });
 
     useProjectStore.setState({
@@ -224,6 +242,7 @@ describe('Phase 3A Project Workspace, Explorer, Viewer & Terminal Isolation', ()
       app: {
         getInfo: vi.fn(async () => ({ ok: true as const, data: mockAppInfo })),
         selectDirectory: vi.fn(async () => ({ ok: true as const, data: null })),
+        detectShells: vi.fn(async () => ({ ok: true as const, data: [] })),
       },
       settings: {
         get: vi.fn(async () => ({ ok: true as const, data: basePreferences })),
@@ -243,6 +262,9 @@ describe('Phase 3A Project Workspace, Explorer, Viewer & Terminal Isolation', ()
             exitCode: null,
             exitSignal: null,
             projectId: req.projectId ?? null,
+            providerId: req.providerId ?? 'shell',
+            accountProfileId: req.accountProfileId ?? null,
+            conversationId: req.conversationId ?? null,
             createdAt: new Date().toISOString(),
             lastActiveAt: new Date().toISOString(),
           };
@@ -273,6 +295,23 @@ describe('Phase 3A Project Workspace, Explorer, Viewer & Terminal Isolation', ()
           };
         }),
         getGitStatus: vi.fn(),
+      },
+      providers: {
+        detectAll: vi.fn(async () => ({ ok: true as const, data: [] })),
+        launchTerminal: vi.fn(),
+      },
+      accounts: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        add: vi.fn(),
+        update: vi.fn(),
+        remove: vi.fn(),
+        checkStatus: vi.fn(),
+        launchLogin: vi.fn(),
+      },
+      conversations: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        discover: vi.fn(async () => ({ ok: true as const, data: [] })),
+        resume: vi.fn(),
       },
       workspace: {
         listDirectory: listDirSpy as unknown as NonNullable<AgentMultiplexerApi['workspace']>['listDirectory'],

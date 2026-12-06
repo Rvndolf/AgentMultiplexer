@@ -1,31 +1,48 @@
 import { ipcRenderer, type IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type {
+  AccountProfile,
   AddProjectInput,
   AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ConversationRecord,
+  CreateAccountProfileInput,
+  CreateEntryRequest,
+  CreateEntryResult,
   CreateTerminalRequest,
+  DeleteEntryRequest,
+  DetectedShellOption,
+  DiscoveredNativeConversation,
   GitDiffRequest,
   GitDiffResult,
   GitWorkingTreeStatus,
   IpcResult,
+  LaunchProviderTerminalRequest,
   ListDirectoryRequest,
   ListDirectoryResult,
   ProjectMetadata,
   ProjectRegistryState,
+  ProviderId,
+  ProviderInfo,
   ReadFileRequest,
   ReadFileResult,
+  RenameEntryRequest,
+  RenameEntryResult,
   RenameTerminalRequest,
   ResizeTerminalRequest,
+  ResumeConversationRequest,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
   TerminalStatusEvent,
   UnsubscribeFn,
+  UpdateAccountProfileInput,
   WorkspaceChangedEvent,
   WorkspaceGitStatusResult,
+  WriteFileRequest,
+  WriteFileResult,
   WriteTerminalRequest,
 } from '@shared/types';
 
@@ -50,6 +67,9 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
           IPC_CHANNELS.DIALOG_SELECT_DIRECTORY,
           defaultPath ? { defaultPath } : {},
         );
+      },
+      detectShells(): Promise<IpcResult<DetectedShellOption[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.APP_DETECT_SHELLS);
       },
     },
     settings: {
@@ -113,6 +133,18 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
       readFile(request: ReadFileRequest): Promise<IpcResult<ReadFileResult>> {
         return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_READ_FILE, request);
       },
+      writeFile(request: WriteFileRequest): Promise<IpcResult<WriteFileResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_WRITE_FILE, request);
+      },
+      createEntry(request: CreateEntryRequest): Promise<IpcResult<CreateEntryResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_CREATE_ENTRY, request);
+      },
+      renameEntry(request: RenameEntryRequest): Promise<IpcResult<RenameEntryResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_RENAME_ENTRY, request);
+      },
+      deleteEntry(request: DeleteEntryRequest): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_DELETE_ENTRY, request);
+      },
       getGitChanges(projectId: string): Promise<IpcResult<WorkspaceGitStatusResult>> {
         return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_GIT_CHANGES, projectId);
       },
@@ -124,6 +156,56 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
       },
       onChanged(listener: (event: WorkspaceChangedEvent) => void): UnsubscribeFn {
         return subscribe<WorkspaceChangedEvent>(IPC_CHANNELS.WORKSPACE_CHANGED, listener);
+      },
+    },
+    providers: {
+      detectAll(): Promise<IpcResult<ProviderInfo[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROVIDER_DETECT_ALL);
+      },
+      launchTerminal(
+        request: LaunchProviderTerminalRequest,
+      ): Promise<IpcResult<TerminalSession>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROVIDER_LAUNCH_TERMINAL, request);
+      },
+    },
+    accounts: {
+      list(providerId?: ProviderId): Promise<IpcResult<AccountProfile[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_LIST, providerId);
+      },
+      add(input: CreateAccountProfileInput): Promise<IpcResult<AccountProfile>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_ADD, input);
+      },
+      update(input: UpdateAccountProfileInput): Promise<IpcResult<AccountProfile>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_UPDATE, input);
+      },
+      remove(accountId: string): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_REMOVE, accountId);
+      },
+      checkStatus(accountId: string): Promise<IpcResult<AccountProfile>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_CHECK_STATUS, accountId);
+      },
+      launchLogin(accountId: string): Promise<IpcResult<TerminalSession>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACCOUNT_LAUNCH_LOGIN, accountId);
+      },
+    },
+    conversations: {
+      list(providerId?: ProviderId): Promise<IpcResult<ConversationRecord[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_LIST, providerId);
+      },
+      discover(request: {
+        providerId: ProviderId;
+        workingDirectory?: string;
+        accountProfileId?: string | null;
+      }): Promise<IpcResult<DiscoveredNativeConversation[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_DISCOVER, request);
+      },
+      resume(request: ResumeConversationRequest): Promise<
+        IpcResult<{
+          terminal: TerminalSession;
+          conversation: ConversationRecord;
+        }>
+      > {
+        return ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_RESUME, request);
       },
     },
   };

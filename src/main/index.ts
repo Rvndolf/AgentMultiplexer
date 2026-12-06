@@ -1,6 +1,10 @@
 import { app, BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
 import { registerIpcHandlers } from './ipc/registerHandlers';
+import { getPlatformInfo } from './platform/platformInfo';
+import { AccountManager } from './services/agent/accountManager';
+import { ConversationManager } from './services/agent/conversationManager';
+import { ProviderRegistry } from './services/agent/providerRegistry';
 import { rootLogger } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
 import { ProjectFileService } from './services/project/projectFileService';
@@ -26,13 +30,23 @@ function sendToMainWindow<TPayload>(channel: string, payload: TPayload): void {
 async function bootstrap(): Promise<void> {
   const userDataPath = app.getPath('userData');
   const preferencesService = PreferencesService.createFromDirectory(userDataPath);
+  const accountManager = AccountManager.createFromDirectory(userDataPath);
+  const conversationManager = ConversationManager.createFromDirectory(userDataPath);
+  const providerRegistry = ProviderRegistry.createDefault();
 
-  // Warm preferences cache before rendering UI.
-  await preferencesService.get();
+  // Warm caches before rendering UI.
+  await Promise.all([
+    preferencesService.get(),
+    accountManager.list(),
+    conversationManager.list(),
+  ]);
 
   terminalManager = new TerminalManager(preferencesService, {
     onData: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_DATA, event),
-    onExit: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_EXIT, event),
+    onExit: (event) => {
+      void conversationManager.markTerminalEnded(event.terminalId, event.exitCode);
+      sendToMainWindow(IPC_CHANNELS.TERMINAL_EXIT, event);
+    },
     onStatus: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_STATUS, event),
   });
 
@@ -70,6 +84,9 @@ async function bootstrap(): Promise<void> {
     projectFileService,
     projectGitService,
     projectWatcherService,
+    providerRegistry,
+    accountManager,
+    conversationManager,
     getMainWindow: () => mainWindow,
   });
 
@@ -105,7 +122,7 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (!getPlatformInfo().keepAliveOnWindowClose) {
     app.quit();
   }
 });

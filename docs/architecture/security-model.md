@@ -19,11 +19,14 @@
 
 ---
 
-## 2. IPC & Process Spawning Controls
+## 2. IPC, Cross-Platform Path Confinement & Process Spawning Controls
 
 - All IPC arguments are validated with `.strict()` Zod schemas in Main (`src/main/ipc/validation.ts`).
 - **Main owns all process spawning**: Renderer never spawns shells, CLIs, or Git processes directly.
-- Avoid shell string interpolation (`exec`); use parameterized `pty.spawn(shell, args, ...)` (Phase 2) and `execFile(binary, args, ...)` (Phases 3–6) so untrusted prompts or branch names cannot trigger shell injection.
+- Avoid shell string interpolation (`exec`); use parameterized `pty.spawn(shell, args, ...)` and `execFile(binary, args, ...)` so untrusted prompts, spaces in Windows/macOS folder names, or branch names cannot trigger shell injection.
+- **Cross-Platform Path Confinement (`src/main/platform/pathHelper.ts` + `ProjectFileService`)**:
+  - Rejects absolute paths (POSIX `/...`, Windows `C:\...`, UNC `\\...`) and null bytes inside workspace relative-path IPCs.
+  - Canonicalizes via `fs.realpath()` and verifies confinement using `path.relative(realRoot, realTarget)` (with case-insensitive root matching on `win32`) so drive roots (`C:\`), Windows casing, and symlink escapes outside the project are reliably blocked.
 
 ---
 

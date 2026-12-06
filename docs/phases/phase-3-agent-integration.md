@@ -1,70 +1,80 @@
-# Phase 3B — Generic Agent Integration, Account Management, and Adapter Architecture
+# Phase 3B — Provider Categorization, Accounts, Multi-Terminal View, Adapters & Native Conversations
 
-**Status**: `NOT STARTED` *(Depends on Phase 3A approval — see [Phase 3A: Project Workspace & File Explorer](phase-3a-project-workspace.md) for the implemented workspace foundation)*
+**Status**: `READY FOR REVIEW` *(Implemented on macOS `arm64`; cross-platform `src/main/platform/` unit-tested; host Electron & Windows/Linux runtime verification recommended)*
 
 ---
 
 ## 1. Objective
-Build **AgentMultiplexer's** provider-independent `AgentAdapter` layer, `AccountProfile` authentication isolation, and `ConversationManager` for native conversation discovery and resumption—supporting **Antigravity (`agy`)**, **OpenCode (`opencode`)**, **Gemini CLI**, and future CLIs without conflating agent types, accounts, instances, processes, terminals, or conversations.
+Transform the Phase 2/3A terminal workspace into a **provider-independent multi-agent and multi-account environment** featuring provider navigation (`All Terminals`, `Antigravity`, `Gemini CLI`, `OpenCode`), isolated account profiles, a multi-panel `All Terminals` workspace (grid/focus/minimize/restore/resize/reorder), a common `ProviderAdapter` interface, and native conversation discovery & resumption (including Antigravity cross-account `/resume` verification).
 
 ## 2. Why This Phase Is Necessary
-The Central Orchestrator Chat (Phase 4) cannot coordinate agents reliably unless AgentMultiplexer first abstracts provider differences behind normalized adapters, isolates authentication contexts per process, and tracks native conversations independently.
+Phase 4's Orchestrator Chat cannot assign roles or transfer context between Antigravity, Gemini CLI, and OpenCode until AgentMultiplexer cleanly separates Providers, Account Profiles, Terminals, and Native Conversations behind one extensible adapter layer.
 
-## 3. Features to Implement
-- **8-Entity Data Model**: Separate Agent Type, Account Profile, Agent Instance, OS Process, Terminal Session, Native Conversation, Task, and Workflow.
-- **`AgentAdapter` Interface & Capability Matrix**: Installation detection, version detection, launching (ACP / SDK / headless JSON / interactive PTY), instruction delivery, normalized event streaming, cancellation, error reporting, native skill discovery/invocation flags, conversation discovery, and native resumption.
-- **Account Profiles**: Represent configured authentication contexts and pass isolated per-process environment/profile directories where officially supported (never mutating global env, extracting private tokens, or auto-rotating accounts for quota bypass).
-- **Antigravity Investigation & Adapter**: Verify `agy` (`1.5.25`), `agy acp`, `-p --output-format stream-json`, `-c`/`--continue`, `--conversation <id>`, `agy conversations list`, and document officially verified vs. experimentally observed cross-account `/resume` behavior.
-- **OpenCode & Gemini CLI Adapters**: Integrate `opencode` (`v2.4.3`, `opencode acp`, `opencode run`, `opencode session`) and evaluate/integrate Gemini CLI based on official docs and local testing.
-- **Agent & Conversation UI**: Workspace inspector showing registered adapters, running instances, account associations, live output, manual terminal fallback, and native conversation browser.
+---
 
-## 4. Technologies Involved
-- `@agentclientprotocol/sdk` (ACP stdio JSON-RPC client for `agy acp`, `opencode acp`, and compatible CLIs)
-- Node.js `child_process` (`execFile` / `spawn`) and Phase 2 `TerminalManager`
-- OS secure storage (`safeStorage`) only if user-entered API key references are stored
+## 3. Scope & Features to Implement
 
-## 5. Technical Concepts to Understand
-- Capability-driven adapter pattern (representing unsupported features explicitly rather than forcing identical behavior).
-- ACP stdio JSON-RPC protocol vs. NDJSON headless streams vs. interactive PTY sessions.
-- Process-scoped environment isolation vs. global environment mutation.
-- Native conversation resumption vs. authorization boundaries (visibility in local cache != guaranteed cross-account permission).
+### 3.1 Provider Categorization & Navigation
+- Introduce provider-scoped terminal navigation: **All Terminals**, **Antigravity**, **Gemini CLI**, **OpenCode** (extensible via `ProviderRegistry`).
+- Each terminal displays Provider, Account Profile, Terminal Name, Project/Workspace, Status, and Native Conversation reference when available.
 
-## 6. Expected Architecture
-See [Agent Adapter, Account, and Conversation Architecture](../architecture/agent-adapter-and-accounts.md).
+### 3.2 Account Management (`AccountManager`)
+- Add/remove account profiles per provider (`cli-managed`, `cli-profile-dir`, `env-var-ref`, `os-keychain-ref`).
+- Trigger official CLI login flows inside a managed terminal, check availability/auth status where exposed, associate accounts with terminals, and switch accounts using supported CLI mechanisms—never extracting OAuth tokens or rotating accounts automatically to evade quotas.
 
-## 7. Files Likely to Change / Be Created
-- `package.json` (`@agentclientprotocol/sdk`)
-- `src/shared/types/agent.ts`, `src/shared/types/ipc.ts`, `src/shared/constants/ipc.ts`
-- `src/main/services/agent/` (`adapter.ts`, `registry.ts`, `antigravityAdapter.ts`, `opencodeAdapter.ts`, `geminiAdapter.ts`, `accountManager.ts`, `conversationManager.ts`, `agentSessionManager.ts`)
-- `src/main/ipc/agentHandlers.ts`, `src/preload/api.ts`
-- `src/renderer/src/stores/useAgentStore.ts`, `src/renderer/src/features/agents/`, `src/renderer/src/features/conversations/`
+### 3.3 Multi-Terminal Workspace (`All Terminals`)
+- Support simultaneous multi-terminal layouts: `single`, `two-column`, `three-column`, `four-grid`, `flexible` resizable panels, plus `focused` maximize/restore.
+- Minimize panels into a dock bar **without terminating PTYs**, restore minimized panels, drag/reorder panels without unmounting `xterm.js`, focus/select, and close individual terminals.
 
-## 8. Implementation Sequence (8 Steps)
-1. Define the separated agent, account profile, instance, process, terminal, and conversation data models.
-2. Design the provider-independent `AgentAdapter` contract and capability matrix.
-3. Evaluate and implement the first straightforward adapter (`OpenCode` / `Gemini CLI` / `Antigravity` based on empirical testing).
-4. Implement `AccountProfile` management and per-process environment isolation.
-5. Investigate and document Antigravity session discovery and cross-account `/resume` behavior.
-6. Implement remaining MVP adapters (`Antigravity`, `OpenCode`, `Gemini CLI`) behind the adapter boundary.
-7. Test multiple concurrent agent instances and strict identity separation.
-8. Document supported/unsupported capabilities per adapter with evidence labels.
+### 3.4 `ProviderAdapter` Interface & Implementations
+- Implement `ProviderAdapter` (`src/main/services/agent/providerAdapter.ts`) covering CLI detection, version checking, launch spec construction, instruction delivery, output metadata parsing, error reporting, and capability matrices.
+- Implement **Antigravity Adapter** first (verifying 5-account launching & `/resume`), followed by **Gemini CLI Adapter** and **OpenCode Adapter**—all sharing the single `TerminalManager` infrastructure.
 
-## 9. Testing Requirements
-- Unit tests for adapter capability matrices, CLI version parsing, ACP/NDJSON stream parsing, and non-rotation on quota errors.
-- Integration tests verifying two instances (e.g., Account A + Account B or Antigravity + OpenCode) run concurrently with independent processes, conversations, and stop controls.
+### 3.5 Native Conversation & Session Management (`ConversationManager`)
+- Track `ConversationRecord` independently of `AccountProfile` (`originalAccountId` vs. `currentAccountId`).
+- Verify Antigravity's cross-account `/resume` (`--conversation`, `-c`) behavior experimentally on `agy 1.5.25` and distinguish native resumption from Phase 4 structured context handoffs.
+- Investigate Gemini CLI and OpenCode (`opencode session list`, `opencode run --session`) session continuation separately without emulating another provider's flags.
 
-## 10. Acceptance Criteria
-1. Detect installed CLIs and display verified versions and capabilities.
-2. Launch, monitor, and safely stop independent agent instances across providers/accounts without disturbing sibling terminals or agents.
-3. Discover and resume native conversations where supported, keeping them separate from AgentMultiplexer workflows.
-4. Surface actionable errors (missing CLI, unauthenticated session, usage limit reached) without silent account switching or token extraction.
-5. Document each adapter's supported and unsupported features accurately.
+---
 
-## 11. Potential Engineering Challenges
-- CLI version drift between `agy`, `opencode`, and `gemini` flags/schemas.
-- Distinguishing experimentally observed cross-account `/resume` behavior from guaranteed authorization.
-- Handling interactive auth flows cleanly via direct terminal fallback without intercepting credentials.
+## 4. Detailed Implementation & Testing Plan (Deliverable #10)
 
-## 12. Dependencies on Previous Phases
-- **Phase 1**: Validated IPC, `JsonStorageRepository`, `PreferencesService`, redacted `AppLogger`.
-- **Phase 2**: `TerminalManager` and OS process lifecycle/cleanup patterns.
+### Step-by-Step Implementation Sequence
+1. **Stage 0 — Platform Compatibility Layer & Phase 2 Validation Gate**: Implement `src/main/platform/` (`platformInfo`, `shellDetector` for Zsh/Bash/PowerShell/cmd/Git Bash, `executableResolver` for `PATH`/`PATHEXT`, `envHelper`, `pathHelper`, `processLifecycle`), migrate scattered `process.platform` checks and `ProjectGitService` `/dev/null` diff, and validate 5 Antigravity accounts + `agy`/`opencode` CLI behavior.
+2. **Stage 1 — Shared Models & IPC**: Add `AccountProfile`, `ConversationRecord`, `ProviderCapabilities`, `TerminalLayoutState`, and update `TerminalSession` (`providerId`, `accountProfileId`, `conversationId`).
+3. **Stage 2 — Account & Conversation Services**: Implement `AccountManager` (`accounts.json` via `JsonStorageRepository`) and `ConversationManager` (`conversations.json`), strictly separating credentials from metadata.
+4. **Stage 3 — `ProviderAdapter` Registry & Antigravity Adapter**: Implement `ProviderRegistry` + `AntigravityAdapter` (`ExecutableResolver`, version verification, launch, `/resume` / `--conversation`, error reporting).
+5. **Stage 4 — Gemini CLI & OpenCode Adapters**: Implement `OpenCodeAdapter` and `GeminiCliAdapter` using cross-platform binary/auth discovery without hardcoding `/opt/homebrew/` or `/Users/`.
+6. **Stage 5 — Multi-Terminal UI & Provider Filtering**: Upgrade `useTerminalStore` with layout state (`single`, `2-col`, `3-col`, `4-grid`, `flexible`, `minimize`, `maximize`, `reorder`) keeping `<TerminalViewport />` mounted across layout transitions; add `All Terminals | Antigravity | Gemini CLI | OpenCode` navigation.
+7. **Stage 6 — Accounts & Conversations UI**: Build Account Profile manager, auth status badges, and Native Conversations browser with explicit native-resume launch action.
+
+### Testing Plan
+- **Unit (`tests/unit/platformLayer.test.ts`)**: Test `ShellDetector` (macOS Zsh/Bash, Windows PowerShell/cmd/Git Bash, Linux Bash/Zsh), `ExecutableResolver` (`PATHEXT`, spaces in paths), `EnvHelper` (`Path` vs `PATH`), and `PathHelper` (`C:\` drive roots, case-insensitivity, traversal/symlink confinement).
+- **Unit (`tests/unit/providerAdapters.test.ts`)**: Test cross-platform CLI detection, version parsing, capability matrices, launch command construction, and error handling for Antigravity, OpenCode, and Gemini CLI.
+- **Unit (`tests/unit/accountAndConversationManagers.test.ts`)**: Test 7-identity separation (`originalAccountId` != `currentAccountId`), `accounts.json` / `conversations.json` persistence, and zero secret serialization.
+- **Component (`tests/unit/multiTerminalLayout.test.tsx`)**: Test grid/2-col/3-col/4-grid/focus switching, minimizing/restoring, maximizing/restoring, and reordering panels while asserting `Terminal.dispose()` is **never** called unless a tab is explicitly closed.
+- **Cross-Platform CI & Live Validation**: Test on macOS, Windows (`ConPTY` + `powershell.exe`/`cmd.exe`/Git Bash), and Linux runners (`ubuntu-latest`), plus live multi-account Antigravity & OpenCode sessions.
+
+---
+
+## 5. Acceptance Criteria
+1. Provider navigation filters (`All Terminals`, `Antigravity`, `Gemini CLI`, `OpenCode`) accurately categorize terminals and remain extensible.
+2. Multiple Antigravity accounts (and OpenCode/Gemini CLI where installed) launch independently with distinct account labels, processes, and conversations.
+3. Multi-terminal layouts (grid, columns, resize, minimize/restore, maximize/restore, reorder) preserve running processes and `xterm.js` output without restarts.
+4. Antigravity cross-account `/resume` and provider-specific session behaviors are verified, documented with evidence labels, and gracefully handle unavailable sessions.
+5. Zero OAuth token extraction or automatic quota-evasion rotation exists.
+
+---
+
+## 6. Phase 3B Usability Refinements (Implemented)
+
+- **Editable Project File Explorer (`ProjectFileService` + `CodeViewer` + `FileTreePanel`)**:
+  - Added IPC-confined `writeFile`, `createEntry`, `renameEntry`, and `deleteEntry` operations in `ProjectFileService` and `projectHandlers.ts` (strict project-root symlink confinement, `.git`/protected credential blocks, 1 MB cap, binary protection).
+  - Upgraded `CodeViewer` to a line-numbered code editor (`Edit` / `Preview` toggle, `Cmd/Ctrl+S` save, `Revert`, `Unsaved` badge) with unsaved-changes close confirmation and delete confirmation modals, while preserving Git change badges and `DiffViewer`.
+- **Collapsible Sidebar (`Sidebar.tsx` + `PreferencesService`)**:
+  - Added collapse/expand toggle (`w-56` vs `w-14`), collapsed navigation tooltips with shortcuts, preserved active indicators, and `sidebarCollapsed` persistence in `preferences.json`.
+- **Resizable & Collapsible Workspace Split (`App.tsx` + `useProjectStore.ts`)**:
+  - Positioned the bottom terminal drawer under the Workspace view with a keyboard- and mouse-draggable horizontal separator (`role="separator"`, persisted height `140..680px`) and collapse toggle while keeping the single `<TerminalWorkspace />` mount alive so `xterm.js` and PTYs never reset.
+- **Provider-Aware Account Isolation & Create Terminal Action (`AccountManager`, `AgentsWorkspaceView`, `TerminalWorkspace`)**:
+  - Verified provider isolation capabilities: OpenCode uses `XDG_*` env directories (`cli-profile-dir`), Gemini CLI uses `GEMINI_CLI_HOME` (`cli-profile-dir`), and Antigravity interactive `agy` uses its CLI-managed active login (display/email notes are metadata only and never masquerade as authenticated or switch interactive accounts). UI distinguishes `Authenticated`, `Unverified`, `Unauthenticated`, `Rate Limited`, and `Unavailable`.
+  - Filtering to a specific provider tab locks the Create Terminal action to launch that provider's adapter/executable directly (`New <Provider> Terminal`) and surfaces missing/unavailable CLI errors inline.

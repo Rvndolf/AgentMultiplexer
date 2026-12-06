@@ -6,6 +6,7 @@ import type {
   AppPreferencesPatch,
   StorageRepository,
 } from '@shared/types';
+import { getDefaultShell } from '../../platform/shellDetector';
 import { JsonStorageRepository } from './jsonRepository';
 
 export const terminalPreferencesSchema = z.object({
@@ -30,6 +31,7 @@ export const appPreferencesSchema = z.object({
   terminal: terminalPreferencesSchema,
   antigravityCliPath: z.string().trim().min(1).max(1024),
   playwrightMcp: playwrightMcpConfigSchema,
+  sidebarCollapsed: z.boolean().optional().default(false),
   updatedAt: z.string(),
 });
 
@@ -39,14 +41,12 @@ export const appPreferencesPatchSchema = z
     terminal: terminalPreferencesSchema.partial().optional(),
     antigravityCliPath: z.string().trim().min(1).max(1024).optional(),
     playwrightMcp: playwrightMcpConfigSchema.partial().optional(),
+    sidebarCollapsed: z.boolean().optional(),
   })
   .strict();
 
 export function createDefaultPreferences(): AppPreferences {
-  const defaultShell =
-    process.platform === 'win32'
-      ? 'powershell.exe'
-      : process.env.SHELL || '/bin/zsh';
+  const defaultShell = getDefaultShell();
 
   return {
     theme: 'dark',
@@ -66,6 +66,7 @@ export function createDefaultPreferences(): AppPreferences {
       requireExplicitTaskPermission: true,
       headless: false,
     },
+    sidebarCollapsed: false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -109,6 +110,7 @@ export class PreferencesService {
         ...current.playwrightMcp,
         ...patch.playwrightMcp,
       },
+      sidebarCollapsed: patch.sidebarCollapsed ?? current.sidebarCollapsed ?? false,
       updatedAt: new Date().toISOString(),
     };
 

@@ -41,6 +41,38 @@ export const readFileSchema = z
   })
   .strict();
 
+export const writeFileSchema = z
+  .object({
+    projectId: z.string().uuid(),
+    relativePath: z.string().trim().min(1).max(1024),
+    content: z.string().max(1024 * 1024),
+  })
+  .strict();
+
+export const createEntrySchema = z
+  .object({
+    projectId: z.string().uuid(),
+    relativePath: z.string().trim().min(1).max(1024),
+    kind: z.enum(['file', 'directory']),
+    content: z.string().max(1024 * 1024).optional(),
+  })
+  .strict();
+
+export const renameEntrySchema = z
+  .object({
+    projectId: z.string().uuid(),
+    oldRelativePath: z.string().trim().min(1).max(1024),
+    newRelativePath: z.string().trim().min(1).max(1024),
+  })
+  .strict();
+
+export const deleteEntrySchema = z
+  .object({
+    projectId: z.string().uuid(),
+    relativePath: z.string().trim().min(1).max(1024),
+  })
+  .strict();
+
 export const gitDiffSchema = z
   .object({
     projectId: z.string().uuid(),
@@ -135,6 +167,50 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
     return runValidatedIpc(readFileSchema, rawPayload, async (req) => {
       const project = await projectWorkspaceService.getProjectOrThrow(req.projectId);
       return projectFileService.readFile(project.id, project.rootPath, req.relativePath);
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_WRITE_FILE, async (_event, rawPayload: unknown) => {
+    return runValidatedIpc(writeFileSchema, rawPayload, async (req) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(req.projectId);
+      return projectFileService.writeFile(
+        project.id,
+        project.rootPath,
+        req.relativePath,
+        req.content,
+      );
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_CREATE_ENTRY, async (_event, rawPayload: unknown) => {
+    return runValidatedIpc(createEntrySchema, rawPayload, async (req) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(req.projectId);
+      return projectFileService.createEntry(
+        project.id,
+        project.rootPath,
+        req.relativePath,
+        req.kind,
+        req.content,
+      );
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_RENAME_ENTRY, async (_event, rawPayload: unknown) => {
+    return runValidatedIpc(renameEntrySchema, rawPayload, async (req) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(req.projectId);
+      return projectFileService.renameEntry(
+        project.id,
+        project.rootPath,
+        req.oldRelativePath,
+        req.newRelativePath,
+      );
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_DELETE_ENTRY, async (_event, rawPayload: unknown) => {
+    return runValidatedIpc(deleteEntrySchema, rawPayload, async (req) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(req.projectId);
+      await projectFileService.deleteEntry(project.id, project.rootPath, req.relativePath);
     });
   });
 

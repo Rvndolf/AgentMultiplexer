@@ -3,6 +3,10 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import { z } from 'zod';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type { AppInfo } from '@shared/types';
+import { detectAvailableShells } from '../platform/shellDetector';
+import type { AccountManager } from '../services/agent/accountManager';
+import type { ConversationManager } from '../services/agent/conversationManager';
+import type { ProviderRegistry } from '../services/agent/providerRegistry';
 import { rootLogger } from '../services/logging/logger';
 import {
   appPreferencesPatchSchema,
@@ -13,6 +17,7 @@ import type { ProjectGitService } from '../services/project/projectGitService';
 import type { ProjectWatcherService } from '../services/project/projectWatcherService';
 import type { ProjectWorkspaceService } from '../services/project/projectWorkspaceService';
 import type { TerminalManager } from '../services/terminal/terminalManager';
+import { registerAgentHandlers } from './agentHandlers';
 import { registerProjectHandlers } from './projectHandlers';
 import { registerTerminalHandlers } from './terminalHandlers';
 import { ipcErr, ipcOk, runValidatedIpc, selectDirectorySchema } from './validation';
@@ -26,6 +31,9 @@ export interface IpcDependencies {
   projectFileService: ProjectFileService;
   projectGitService: ProjectGitService;
   projectWatcherService: ProjectWatcherService;
+  providerRegistry: ProviderRegistry;
+  accountManager: AccountManager;
+  conversationManager: ConversationManager;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -39,6 +47,10 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       electronVersion: process.versions.electron,
       nodeVersion: process.versions.node,
     }));
+  });
+
+  ipcMain.handle(IPC_CHANNELS.APP_DETECT_SHELLS, async () => {
+    return runValidatedIpc(z.undefined(), undefined, () => detectAvailableShells());
   });
 
   ipcMain.handle(IPC_CHANNELS.DIALOG_SELECT_DIRECTORY, async (_event, rawPayload: unknown) => {
@@ -108,6 +120,14 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     projectGitService: deps.projectGitService,
     projectWatcherService: deps.projectWatcherService,
   });
+  registerAgentHandlers({
+    preferencesService: deps.preferencesService,
+    providerRegistry: deps.providerRegistry,
+    accountManager: deps.accountManager,
+    conversationManager: deps.conversationManager,
+    projectWorkspaceService: deps.projectWorkspaceService,
+    terminalManager: deps.terminalManager,
+  });
 
-  logger.info('Registered Phase 1, Phase 2, and Phase 3A IPC handlers');
+  logger.info('Registered Phase 1, Phase 2, Phase 3A, and Phase 3B IPC handlers');
 }

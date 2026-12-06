@@ -2,11 +2,20 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import ignore, { type Ignore } from 'ignore';
 import type {
+  CreateEntryResult,
   FilePreviewStatus,
   FileTreeNode,
   ListDirectoryResult,
   ReadFileResult,
+  RenameEntryResult,
+  WriteFileResult,
 } from '@shared/types';
+
+import {
+  hasAbsolutePrefix,
+  isPathInsideRoot,
+  toPosixRelative,
+} from '../../platform/pathHelper';
 
 export const MAX_DIR_ENTRIES = 1000;
 export const MAX_PREVIEW_BYTES = 1024 * 1024; // 1 MB
@@ -113,10 +122,6 @@ const EXTENSION_TO_LANGUAGE: Record<string, string> = {
   '.log': 'plaintext',
 };
 
-export function toPosixRelative(relativePath: string): string {
-  return relativePath.split(path.sep).join('/');
-}
-
 export function isProtectedRelativePath(relativePath: string): boolean {
   const normalized = toPosixRelative(relativePath).replace(/^\/+/, '');
   if (!normalized) {
@@ -167,7 +172,7 @@ export function isProbablyBinaryBuffer(buffer: Buffer, filePath: string): boolea
 }
 
 /**
- * Provides strictly confined, read-only directory listing and file previewing
+ * Provides strictly confined directory listing, preview, and validated file editing
  * for registered project roots. Prevents path traversal, symlink escapes,
  * credential exposure, and full-repo recursive scans.
  */
@@ -196,20 +201,15 @@ export class ProjectFileService {
     }
 
     const trimmedInput = relativePath.trim();
-    if (
-      path.isAbsolute(trimmedInput) ||
-      trimmedInput.startsWith('/') ||
-      trimmedInput.startsWith('\\') ||
-      /^[a-zA-Z]:/.test(trimmedInput)
-    ) {
+    if (hasAbsolutePrefix(trimmedInput)) {
       throw new Error('Absolute paths are not permitted inside workspace requests.');
     }
 
-    const cleanInput = trimmedInput;
+    const cleanInput = toPosixRelative(trimmedInput);
     const realRoot = await fs.realpath(projectRoot);
     const candidate = cleanInput ? path.resolve(realRoot, cleanInput) : realRoot;
 
-    if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    if (!isPathInsideRoot(realRoot, candidate)) {
       throw new Error('Path traversal outside project root is forbidden.');
     }
 
@@ -221,7 +221,7 @@ export class ProjectFileService {
       if (allowMissingTarget && code === 'ENOENT') {
         const parentDir = path.dirname(candidate);
         const realParent = await fs.realpath(parentDir);
-        if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
+        if (!isPathInsideRoot(realRoot, realParent)) {
           throw new Error('Path traversal outside project root is forbidden.');
         }
         realTarget = path.join(realParent, path.basename(candidate));
@@ -230,7 +230,7 @@ export class ProjectFileService {
       }
     }
 
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    if (!isPathInsideRoot(realRoot, realTarget)) {
       throw new Error('Symlink or path resolves outside the project root.');
     }
 
@@ -425,6 +425,213 @@ export class ProjectFileService {
       languageHint: detectLanguageHint(normalizedRelative),
       sizeBytes: stats.size,
     };
+  }
+
+  private assertEditableRelativePath(normalizedRelative: string, actionLabel: string): void {
+    if (!normalizedRelative) {
+      throw new Error(`Cannot ${actionLabel} project root directory.`);
+    }
+    if (normalizedRelative === '.git' || normalizedRelative.startsWith('.git/')) {
+      throw new Error(`Cannot ${actionLabel} internal .git metadata.`);
+    }
+    if (isProtectedRelativePath(normalizedRelative)) {
+      throw new Error(`Protected credential or environment file cannot be ${actionLabel}d via editor.`);
+    }
+  }
+
+  private async resolveNestedMissingTarget(
+    projectRoot: string,
+    relativePath: string,
+  ): Promise<{ realRoot: string; realTarget: string; normalizedRelative: string }> {
+    if (relativePath.includes('\0')) {
+      throw new Error('Invalid path containing null byte.');
+    }
+    const trimmedInput = relativePath.trim();
+    if (hasAbsolutePrefix(trimmedInput)) {
+      throw new Error('Absolute paths are not permitted inside workspace requests.');
+    }
+    const cleanInput = toPosixRelative(trimmedInput);
+    if (!cleanInput) {
+      throw new Error('Target path cannot be empty.');
+    }
+
+    const realRoot = await fs.realpath(projectRoot);
+    const segments = cleanInput.split('/').filter(Boolean);
+    if (segments.some((seg) => seg === '.' || seg === '..')) {
+      throw new Error('Relative traversal segments are not allowed.');
+    }
+
+    // Walk segments so every existing ancestor symlink must resolve inside realRoot.
+    let current = realRoot;
+    for (let i = 0; i < segments.length; i += 1) {
+      const nextCandidate = path.join(current, segments[i]!);
+      try {
+        const realStep = await fs.realpath(nextCandidate);
+        if (!isPathInsideRoot(realRoot, realStep)) {
+          throw new Error('Symlink or path resolves outside the project root.');
+        }
+        current = realStep;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT') {
+          throw error;
+        }
+        current = path.join(current, ...segments.slice(i));
+        break;
+      }
+    }
+
+    if (!isPathInsideRoot(realRoot, current)) {
+      throw new Error('Path resolves outside project root.');
+    }
+
+    return {
+      realRoot,
+      realTarget: current,
+      normalizedRelative: toPosixRelative(path.relative(realRoot, current)),
+    };
+  }
+
+  async writeFile(
+    projectId: string,
+    projectRoot: string,
+    relativePath: string,
+    content: string,
+  ): Promise<WriteFileResult> {
+    const confined = await this.resolveConfinedPath(projectRoot, relativePath, false);
+    const { realRoot, realTarget, normalizedRelative } = confined;
+    this.assertEditableRelativePath(normalizedRelative, 'modifie');
+
+    const stats = await fs.stat(realTarget);
+    if (!stats.isFile()) {
+      throw new Error('Selected path is not a regular file.');
+    }
+
+    const existingBuffer = await fs.readFile(realTarget);
+    if (isProbablyBinaryBuffer(existingBuffer, realTarget)) {
+      throw new Error('Binary or unsupported non-text files cannot be edited.');
+    }
+
+    const byteLength = Buffer.byteLength(content, 'utf8');
+    if (byteLength > MAX_PREVIEW_BYTES) {
+      throw new Error(`Content exceeds the ${Math.round(MAX_PREVIEW_BYTES / 1024)} KB edit limit.`);
+    }
+
+    await fs.writeFile(realTarget, content, 'utf8');
+    if (normalizedRelative.endsWith('.gitignore')) {
+      this.invalidateIgnoreCache(realRoot);
+    }
+
+    const nextStats = await fs.stat(realTarget);
+    return {
+      projectId,
+      relativePath: normalizedRelative,
+      absolutePath: realTarget,
+      sizeBytes: nextStats.size,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async createEntry(
+    projectId: string,
+    projectRoot: string,
+    relativePath: string,
+    kind: 'file' | 'directory',
+    content = '',
+  ): Promise<CreateEntryResult> {
+    const { realRoot, realTarget, normalizedRelative } =
+      await this.resolveNestedMissingTarget(projectRoot, relativePath);
+    this.assertEditableRelativePath(normalizedRelative, 'create');
+
+    const exists = await fs.lstat(realTarget).then(() => true).catch(() => false);
+    if (exists) {
+      throw new Error(`Path already exists: ${normalizedRelative}`);
+    }
+
+    const parentDir = path.dirname(realTarget);
+    if (!isPathInsideRoot(realRoot, parentDir)) {
+      throw new Error('Parent directory resolves outside project root.');
+    }
+    await fs.mkdir(parentDir, { recursive: true });
+
+    if (kind === 'directory') {
+      await fs.mkdir(realTarget);
+    } else {
+      const byteLength = Buffer.byteLength(content, 'utf8');
+      if (byteLength > MAX_PREVIEW_BYTES) {
+        throw new Error(`Initial content exceeds ${Math.round(MAX_PREVIEW_BYTES / 1024)} KB.`);
+      }
+      await fs.writeFile(realTarget, content, { encoding: 'utf8', flag: 'wx' });
+    }
+
+    if (normalizedRelative.endsWith('.gitignore')) {
+      this.invalidateIgnoreCache(realRoot);
+    }
+
+    return {
+      projectId,
+      relativePath: normalizedRelative,
+      kind,
+    };
+  }
+
+  async renameEntry(
+    projectId: string,
+    projectRoot: string,
+    oldRelativePath: string,
+    newRelativePath: string,
+  ): Promise<RenameEntryResult> {
+    const oldConfined = await this.resolveConfinedPath(projectRoot, oldRelativePath, false);
+    this.assertEditableRelativePath(oldConfined.normalizedRelative, 'rename');
+
+    const newConfined = await this.resolveNestedMissingTarget(projectRoot, newRelativePath);
+    this.assertEditableRelativePath(newConfined.normalizedRelative, 'rename');
+
+    if (oldConfined.normalizedRelative === newConfined.normalizedRelative) {
+      return {
+        projectId,
+        oldRelativePath: oldConfined.normalizedRelative,
+        newRelativePath: newConfined.normalizedRelative,
+      };
+    }
+
+    const targetExists = await fs
+      .lstat(newConfined.realTarget)
+      .then(() => true)
+      .catch(() => false);
+    if (targetExists) {
+      throw new Error(`Destination already exists: ${newConfined.normalizedRelative}`);
+    }
+
+    await fs.mkdir(path.dirname(newConfined.realTarget), { recursive: true });
+    await fs.rename(oldConfined.realTarget, newConfined.realTarget);
+
+    if (
+      oldConfined.normalizedRelative.endsWith('.gitignore') ||
+      newConfined.normalizedRelative.endsWith('.gitignore')
+    ) {
+      this.invalidateIgnoreCache(oldConfined.realRoot);
+    }
+
+    return {
+      projectId,
+      oldRelativePath: oldConfined.normalizedRelative,
+      newRelativePath: newConfined.normalizedRelative,
+    };
+  }
+
+  async deleteEntry(
+    _projectId: string,
+    projectRoot: string,
+    relativePath: string,
+  ): Promise<void> {
+    const confined = await this.resolveConfinedPath(projectRoot, relativePath, false);
+    this.assertEditableRelativePath(confined.normalizedRelative, 'delete');
+
+    await fs.rm(confined.realTarget, { recursive: true, force: false });
+    if (confined.normalizedRelative.endsWith('.gitignore')) {
+      this.invalidateIgnoreCache(confined.realRoot);
+    }
   }
 
   private async getIgnoreMatcher(realRoot: string, relativeDir: string): Promise<Ignore> {

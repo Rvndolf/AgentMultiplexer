@@ -93,6 +93,50 @@ export interface ReadFileResult {
   reason?: string;
 }
 
+export interface WriteFileRequest {
+  projectId: string;
+  relativePath: string;
+  content: string;
+}
+
+export interface WriteFileResult {
+  projectId: string;
+  relativePath: string;
+  absolutePath: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface CreateEntryRequest {
+  projectId: string;
+  relativePath: string;
+  kind: 'file' | 'directory';
+  content?: string;
+}
+
+export interface CreateEntryResult {
+  projectId: string;
+  relativePath: string;
+  kind: 'file' | 'directory';
+}
+
+export interface RenameEntryRequest {
+  projectId: string;
+  oldRelativePath: string;
+  newRelativePath: string;
+}
+
+export interface RenameEntryResult {
+  projectId: string;
+  oldRelativePath: string;
+  newRelativePath: string;
+}
+
+export interface DeleteEntryRequest {
+  projectId: string;
+  relativePath: string;
+}
+
 export type GitChangeKind =
   | 'modified'
   | 'added'

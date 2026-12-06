@@ -1,62 +1,42 @@
 # Master Engineering Roadmap
 
-**AgentMultiplexer** is built incrementally across eight gated phases, progressing from a hardened desktop shell (Phase 1) and reliable terminal/process infrastructure (Phase 2), through provider-independent agent adapters and account isolation (Phase 3), to the **Central Orchestrator Chat** and collaborative multi-agent workflows (Phase 4), project/worktree isolation (Phase 5), MCP tools (Phase 6), hardening (Phase 7), and release packaging (Phase 8).
+**AgentMultiplexer** is a local-first desktop workspace that acts as the **coordinator** across multiple independent CLI-based AI coding agents (`Google Antigravity`, `Gemini CLI`, `OpenCode`, and future providers like `Claude Code` and `Codex`), terminals, isolated accounts, native conversations, and project workspaces.
 
 ---
 
-## 1. Phase Sequence & Dependency Map
+## 1. Phase Sequence & Current Status
 
 ```mermaid
 flowchart TD
-    P1["Phase 1: Desktop Foundation (APPROVED)"] --> P2["Phase 2: Terminal Multiplexer (APPROVED)"]
-    P2 --> P3A["Phase 3A: Project Workspace & Explorer (READY FOR REVIEW)"]
-    P1 --> P3A
-    P3A --> P3["Phase 3B: Agent Adapters, Account Profiles & Conversation Discovery"]
-    P2 --> P3
-    P2 --> P4
-    P3 --> P4["Phase 4: Central Orchestrator Chat, Workflows, Handoffs & Recovery"]
-    P3A --> P5
-    P4 --> P5["Phase 5: Git Worktrees & Multi-Agent Isolation"]
-    P3 --> P6
-    P4 --> P6["Phase 6: Tool & MCP Integration"]
-    P1 --> P7
-    P2 --> P7
-    P3 --> P7
-    P4 --> P7
-    P5 --> P7
-    P6 --> P7["Phase 7: Reliability, Security & Observability"]
-    P7 --> P8["Phase 8: Packaging & Release"]
+    P1["Phase 1: Desktop Foundation (APPROVED)"] --> P2["Phase 2: Terminal Multiplexer (APPROVED; 5-Account Gate Pending)"]
+    P2 --> P3A["Phase 3A: Project Workspace & File Explorer (APPROVED)"]
+    P3A --> P3B["Phase 3B: Provider Categorization, Accounts, Multi-Terminal View, Adapters & Conversations (READY FOR REVIEW)"]
+    P3B --> P4["Phase 4: Central Orchestrator Chat, Roles, Context Manager, Handoffs & Delegation"]
+    P4 --> P5["Phase 5: Workspace Isolation & Git Worktrees"]
+    P5 --> P6["Phase 6: MCP & Tool Integration"]
+    P6 --> P7["Phase 7: Reliability, Recovery, Quota Handling & Security"]
+    P7 --> P8["Phase 8: Packaging, Release & Public Presentation"]
 ```
 
-| Phase | Core Contribution | Depends On |
+| Phase | Scope & Contribution | Status |
 | --- | --- | --- |
-| **Phase 1: Desktop Foundation** | Hardened Electron window, preload `contextBridge`, Zod IPC, atomic JSON persistence, redacted logging, dark-first React shell, Settings. | Phase 0 architecture |
-| **Phase 2: Terminal Multiplexer** | Reliable `node-pty` OS processes, `@xterm/xterm` tabs, bidirectional IPC streaming, resizing, exit/crash handling, `before-quit` cleanup. | Phase 1 |
-| **Phase 3A: Project Workspace & File Explorer** | Local project selection, lazy `.gitignore`-aware Explorer, read-only `highlight.js` Code Viewer, Git diff viewer, debounced `fs.watch`, terminal-project isolation. | Phases 1, 2 |
-| **Phase 3B: Generic Agent Integration, Accounts & Adapters** | Provider-independent `AgentAdapter`, capability matrix, `AccountProfile` isolation, native conversation discovery/resumption (`Antigravity`, `OpenCode`, `Gemini CLI`), ACP/SDK/CLI/PTY transports. | Phases 1, 2, 3A |
-| **Phase 4: Central Orchestrator Chat & Workflows** | Primary natural-language Orchestrator Chat, deterministic planner, editable plan preview/approval, scoped instructions, sequential/parallel execution, artifact handoffs, checkpoints, native-resume vs. handoff recovery, Workflow View. | Phases 1, 2, 3 |
-| **Phase 5: Project Management & Workspace Isolation** | Multi-repo registration, Git status, project-scoped agents/workflows, optional `git worktree` isolation for concurrent edits, workspace mismatch detection. | Phases 1, 2, 4 |
-| **Phase 6: Tool & MCP Integration** | MCP server registry, tool discovery, health checks, Playwright and other tool servers, explicit permission gating. | Phases 3, 4 |
-| **Phase 7: Reliability, Security & Observability** | Persistent workflow/checkpoint recovery, process monitoring, log rotation & redaction, security audits (Electron/IPC/credentials), concurrent workflow E2E tests. | Phases 1–6 |
-| **Phase 8: Packaging & Release** | Branding/icons, `node-pty` ASAR unpacking, executable discovery across OSes, macOS/Windows/Linux builds, install/release docs. | Phases 1–7 |
+| **Phase 1: Desktop Foundation** | Hardened Electron window, preload `contextBridge`, Zod IPC, atomic JSON persistence, redacted logging, dark-first React shell, Settings. | `APPROVED` *(Implemented)* |
+| **Phase 2: Terminal Multiplexer** | Multi-tab `node-pty` + `xterm.js` workspace, process lifecycle, `before-quit` cleanup. *(Note: Multi-account Antigravity CLI validation remains open at the Phase 2->3 validation gate.)* | `APPROVED` *(5-account validation pending)* |
+| **Phase 3A: Project Workspace & File Explorer** | Project selector, lazy `.gitignore`-aware File Explorer, read-only `highlight.js` Code Viewer, unified Git Diff Viewer, debounced `fs.watch`, project-bound terminal identity. *(Cross-platform path/diff hardening completed in Phase 3B Platform Layer.)* | `APPROVED` *(Implemented)* |
+| **Phase 3B: Agent Integration & Account Management** | **0.** Dedicated `src/main/platform/` Cross-Platform Layer; **3.1** Provider categorization (`All Terminals`, `Antigravity`, `Gemini CLI`, `OpenCode`, `Shell`); **3.2** Account Profiles & native auth flows; **3.3** Multi-Terminal `All Terminals` workspace (grid/focus/resize/minimize/restore/reorder); **3.4** `ProviderAdapter` interface + cross-platform CLI discovery; **3.5** Native Conversation tracking & Antigravity cross-account `/resume` verification. | `READY FOR REVIEW` *(Implemented)* |
+| **Phase 4: Central Orchestration & Collaboration** | **4.1** Orchestrator Chat, **4.2** Provider-independent `AgentRole` specializations, **4.3** Centralized Context Manager (first-class versioned store), **4.4** Structured Context Handoff System, **4.5** Sequential & parallel delegation with conflict protection. | `NOT STARTED` |
+| **Phase 5: Workspace Isolation & Git Worktrees** | Git worktree isolation per task/agent, branch & diff attribution across worktrees, conflict detection, user-controlled safe merging. | `NOT STARTED` |
+| **Phase 6: MCP & Tool Integration** | Extensible MCP server registry (filesystem, git, Playwright, docs, dev tools), tool discovery, provider compatibility checks, explicit permission gating. | `NOT STARTED` |
+| **Phase 7: Reliability, Recovery & Security** | Crash detection & restart reconciliation, session/task/context/handoff persistence, transparent quota/unavailability recovery (no auto-rotation), full security hardening. | `NOT STARTED` |
+| **Phase 8: Packaging, Release & Public Presentation** | macOS & Windows builds, branding/icons, onboarding, repo cleanup (zero secrets/internal scratch), public README/Install/User Guide/Providers/Contributing docs, GitHub release. | `NOT STARTED` |
 
 ---
 
-## 2. Why This Order Is Mandatory
+## 2. Mandatory Global Architectural Principles
 
-1. **Phase 2 before Phase 3**: Interactive CLIs and process lifecycle management require rock-solid PTY and child-process cleanup first.
-2. **Phase 3 before Phase 4**: The Central Orchestrator Chat must not be built as a disconnected chatbot; it relies on real `AgentAdapter` capabilities, `AccountProfile` isolation, and `ConversationManager` APIs.
-3. **Phase 5 alongside/after Phase 4**: Parallel agents modifying the same repository require `git worktree` isolation so independent tasks never overwrite each other's changes.
-
----
-
-## 3. Architectural Risks & Unresolved Decisions
-
-| Risk / Open Question | Impact | Mitigation / Investigation Plan |
-| --- | --- | --- |
-| **Antigravity cross-account conversation resumption** | User observed `/resume` showing prior conversations after switching accounts; authorization across accounts may differ from local list visibility or across CLI versions (`agy 1.5.25`). | Investigate officially documented vs. experimental behavior in Phase 3; treat authorization failure cleanly and fall back to structured handoff. |
-| **Gemini CLI / Claude Code / Codex availability** | Not installed on current local test machine. | Verify official docs and local installs during Phase 3 before marking their adapters `Verified`. |
-| **Native skill invocation heterogeneity** | `agy`, `opencode`, `gemini`, and `claude` use different skill/plugin/command conventions. | Discover/invoke native skills only when adapter verifies support; use AgentMultiplexer instruction templates otherwise and label honestly. |
-| **`node-pty` Windows & macOS `arm64` native builds** | ABI mismatch or ASAR packaging issues (`pty.node`, `spawn-helper`, ConPTY). | Rebuild via `@electron/rebuild`, externalize in Vite, unpack from ASAR, and test on target OSes before claiming support. |
-| **Local persistence scaling (JSON vs. SQLite)** | Large workflow histories, checkpoints, and chat logs could outgrow flat JSON files. | Keep `StorageRepository<T>` abstraction; evaluate SQLite (`better-sqlite3`) in Phase 4/7 only when justified. |
-| **Phase 1 `AgentDock` branding residue** | Phase 1 code uses `AgentDock` / `window.agentDock`. | Execute minimal pre-Phase-2 branding rename (ADR-010) once approved. |
+1. **Provider Independence**: Every CLI integrates through `ProviderAdapter`; never hardcode the workspace around Antigravity alone.
+2. **Seven Separate Identity Models**: Never combine **Provider**, **Account**, **Terminal**, **Conversation**, **Project**, **Task**, and **Agent Role** into one identifier.
+3. **Context Is a First-Class System**: Centralized Context Management and Handoffs have explicit schemas, versioning, and project/task persistence—never ad-hoc prompt strings.
+4. **Native Functionality First**: Prefer native session resumption (e.g., `/resume`, `--conversation`, `--session`) where supported; transparently use structured handoffs when unavailable without claiming a new session is a resumed native conversation.
+5. **Extensible Design**: Adding a new CLI provider requires only a new `ProviderAdapter`, capability matrix, auth integration, and tests.
+6. **User Control & Quota Integrity**: Never extract OAuth tokens, silently rotate accounts to bypass limits, auto-merge Git branches, or run destructive tools without explicit user approval.

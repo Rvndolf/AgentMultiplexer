@@ -119,4 +119,49 @@ describe('ProjectFileService', () => {
     expect(codeRes.languageHint).toBe('typescript');
     expect(codeRes.content).toContain('export const ok = true');
   });
+
+  it('creates, edits, renames, and deletes files/folders inside projectRoot while blocking escapes and protected paths', async () => {
+    const root = await createTempDir('agentmultiplexer-edit-');
+    const outsideDir = await createTempDir('agentmultiplexer-edit-outside-');
+    await fs.writeFile(path.join(outsideDir, 'outside.txt'), 'do-not-touch', 'utf8');
+    await fs.mkdir(path.join(root, '.git'));
+    await fs.writeFile(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    await fs.writeFile(path.join(root, '.env'), 'SECRET=1', 'utf8');
+    await fs.writeFile(path.join(root, 'binary.png'), Buffer.from([0x89, 0x50, 0x00, 0x4e]));
+    await fs.symlink(outsideDir, path.join(root, 'outside-link'));
+
+    const svc = new ProjectFileService();
+
+    // Create folder & file
+    const createdDir = await svc.createEntry('p1', root, 'src/utils', 'directory');
+    expect(createdDir.kind).toBe('directory');
+    const createdFile = await svc.createEntry('p1', root, 'src/utils/math.ts', 'file', 'export const a = 1;\n');
+    expect(createdFile.relativePath).toBe('src/utils/math.ts');
+
+    // Duplicate create rejected
+    await expect(
+      svc.createEntry('p1', root, 'src/utils/math.ts', 'file', 'dup'),
+    ).rejects.toThrow(/already exists/i);
+
+    // Edit & verify saved on disk
+    const writeRes = await svc.writeFile('p1', root, 'src/utils/math.ts', 'export const a = 42;\n');
+    expect(writeRes.sizeBytes).toBe(21);
+    expect(await fs.readFile(path.join(root, 'src', 'utils', 'math.ts'), 'utf8')).toBe('export const a = 42;\n');
+
+    // Protected, binary, and .git edits/mutations blocked
+    await expect(svc.writeFile('p1', root, '.env', 'HACK=1')).rejects.toThrow(/Protected/i);
+    await expect(svc.writeFile('p1', root, 'binary.png', 'text')).rejects.toThrow(/Binary/i);
+    await expect(svc.deleteEntry('p1', root, '.git/HEAD')).rejects.toThrow(/\.git/i);
+    await expect(svc.createEntry('p1', root, 'outside-link/evil.txt', 'file', 'x')).rejects.toThrow(/outside/i);
+    await expect(svc.renameEntry('p1', root, 'src/utils/math.ts', '../outside.txt')).rejects.toThrow(/Relative traversal/i);
+
+    // Rename file & folder
+    await svc.renameEntry('p1', root, 'src/utils/math.ts', 'src/utils/calc.ts');
+    expect(await fs.readFile(path.join(root, 'src', 'utils', 'calc.ts'), 'utf8')).toBe('export const a = 42;\n');
+
+    // Delete folder cleanly inside projectRoot
+    await svc.deleteEntry('p1', root, 'src/utils');
+    await expect(fs.stat(path.join(root, 'src', 'utils'))).rejects.toThrow();
+    expect(await fs.readFile(path.join(outsideDir, 'outside.txt'), 'utf8')).toBe('do-not-touch');
+  });
 });

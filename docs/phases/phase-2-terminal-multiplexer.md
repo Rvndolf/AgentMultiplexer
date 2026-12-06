@@ -1,6 +1,6 @@
 # Phase 2 — Terminal Multiplexer
 
-**Status**: `Implemented` *(Gate: `READY FOR REVIEW` — automated unit, component, Electron+PTY, and package ASAR unpack checks passed; awaiting interactive 4-terminal manual check & Phase 3 approval)*
+**Status**: `APPROVED` *(Multi-PTY terminal management is verified; Phase 2 Validation Gate for five external Antigravity accounts remains active before Phase 3B rollout — see [Phase Gates](../development/phase-gates.md))*
 
 ---
 
@@ -18,6 +18,7 @@ Phase 3 agent adapters and Phase 4 orchestrated workflows depend on rock-solid p
 - Working-directory selection per terminal (defaulting from `AppPreferences`).
 - OS process lifecycle tracking (`starting`, `running`, `exited`, `errored`), exit code reporting, crash handling, and `before-quit` cleanup.
 - Direct interactive shell support allowing users to run multiple CLI instances (e.g., `agy`, `opencode`, shells, test runners) independently.
+- **Cross-Platform Terminal Hardening (Pre-Phase 3B)**: Consolidate shell detection (Zsh/Bash on macOS & Linux; PowerShell, `cmd.exe`, and Git Bash when installed on Windows), ConPTY options, Unicode/UTF-8 env handling, and process cleanup into `src/main/platform/` (ADR-014).
 
 ## 4. Technologies Involved
 - **Main Process**: `node-pty` (compiled for Electron ABI via `@electron/rebuild`; externalized in `vite.main.config.ts`; unpacked from `app.asar` in `forge.config.ts`)

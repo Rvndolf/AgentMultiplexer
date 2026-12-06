@@ -1,5 +1,11 @@
 import { create } from 'zustand';
-import type { CreateTerminalRequest, TerminalSession, UnsubscribeFn } from '@shared/types';
+import type {
+  CreateTerminalRequest,
+  TerminalLayoutMode,
+  TerminalProviderCategory,
+  TerminalSession,
+  UnsubscribeFn,
+} from '@shared/types';
 import { desktopClient } from '../services/desktopClient';
 
 type OutputListener = (data: string) => void;
@@ -47,15 +53,32 @@ function dispatchTerminalOutput(terminalId: string, data: string): void {
   pendingOutputBuffers.set(terminalId, queue);
 }
 
+export type ProviderFilter = 'all' | TerminalProviderCategory;
+
 interface TerminalStoreState {
   sessions: TerminalSession[];
   activeTerminalId: string | null;
+  providerFilter: ProviderFilter;
+  layoutMode: TerminalLayoutMode;
+  previousLayoutMode: TerminalLayoutMode;
+  panelOrder: string[];
+  minimizedIds: string[];
+  maximizedId: string | null;
+  panelWeights: Record<string, number>;
   isCreating: boolean;
   error: string | null;
   clearNonceById: Record<string, number>;
 
   clearError: () => void;
   selectTerminal: (terminalId: string) => void;
+  setProviderFilter: (filter: ProviderFilter) => void;
+  setLayoutMode: (mode: TerminalLayoutMode) => void;
+  minimizeTerminal: (terminalId: string) => void;
+  restoreTerminal: (terminalId: string) => void;
+  toggleMaximizeTerminal: (terminalId: string) => void;
+  movePanel: (terminalId: string, direction: 'left' | 'right') => void;
+  adjustPanelWeight: (terminalId: string, delta: number) => void;
+  registerLaunchedSession: (session: TerminalSession) => void;
   loadSessions: () => Promise<void>;
   initEventBridge: () => UnsubscribeFn;
   createTerminal: (request?: CreateTerminalRequest) => Promise<TerminalSession | null>;
@@ -67,24 +90,139 @@ interface TerminalStoreState {
 export const useTerminalStore = create<TerminalStoreState>((set, get) => ({
   sessions: [],
   activeTerminalId: null,
+  providerFilter: 'all',
+  layoutMode: 'two-column',
+  previousLayoutMode: 'two-column',
+  panelOrder: [],
+  minimizedIds: [],
+  maximizedId: null,
+  panelWeights: {},
   isCreating: false,
   error: null,
   clearNonceById: {},
 
   clearError: () => set({ error: null }),
 
-  selectTerminal: (terminalId) => set({ activeTerminalId: terminalId }),
+  selectTerminal: (terminalId) =>
+    set((state) => ({
+      activeTerminalId: terminalId,
+      minimizedIds: state.minimizedIds.filter((id) => id !== terminalId),
+    })),
+
+  setProviderFilter: (filter) => set({ providerFilter: filter }),
+
+  setLayoutMode: (mode) =>
+    set((state) => ({
+      layoutMode: mode,
+      previousLayoutMode: state.layoutMode,
+      maximizedId: null,
+    })),
+
+  minimizeTerminal: (terminalId) =>
+    set((state) => {
+      const nextMinimized = state.minimizedIds.includes(terminalId)
+        ? state.minimizedIds
+        : [...state.minimizedIds, terminalId];
+      const nextMaximized = state.maximizedId === terminalId ? null : state.maximizedId;
+      const visibleRemaining = state.sessions.filter(
+        (s) => !nextMinimized.includes(s.id),
+      );
+      const nextActive =
+        state.activeTerminalId === terminalId
+          ? (visibleRemaining[0]?.id ?? null)
+          : state.activeTerminalId;
+      return {
+        minimizedIds: nextMinimized,
+        maximizedId: nextMaximized,
+        activeTerminalId: nextActive,
+      };
+    }),
+
+  restoreTerminal: (terminalId) =>
+    set((state) => ({
+      minimizedIds: state.minimizedIds.filter((id) => id !== terminalId),
+      activeTerminalId: terminalId,
+    })),
+
+  toggleMaximizeTerminal: (terminalId) =>
+    set((state) => {
+      if (state.maximizedId === terminalId) {
+        return {
+          maximizedId: null,
+          layoutMode: state.previousLayoutMode,
+        };
+      }
+      return {
+        previousLayoutMode: state.layoutMode,
+        maximizedId: terminalId,
+        activeTerminalId: terminalId,
+        minimizedIds: state.minimizedIds.filter((id) => id !== terminalId),
+      };
+    }),
+
+  movePanel: (terminalId, direction) =>
+    set((state) => {
+      const order = [...state.panelOrder];
+      const index = order.indexOf(terminalId);
+      if (index === -1) {
+        return state;
+      }
+      const targetIndex = direction === 'left' ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= order.length) {
+        return state;
+      }
+      const currentItem = order[index]!;
+      const swapItem = order[targetIndex]!;
+      order[index] = swapItem;
+      order[targetIndex] = currentItem;
+      return { panelOrder: order };
+    }),
+
+  adjustPanelWeight: (terminalId, delta) =>
+    set((state) => {
+      const current = state.panelWeights[terminalId] ?? 1;
+      const next = Math.max(0.5, Math.min(3, Number((current + delta).toFixed(2))));
+      return {
+        panelWeights: {
+          ...state.panelWeights,
+          [terminalId]: next,
+        },
+      };
+    }),
+
+  registerLaunchedSession: (session) =>
+    set((state) => {
+      const exists = state.sessions.some((item) => item.id === session.id);
+      return {
+        sessions: exists
+          ? state.sessions.map((item) => (item.id === session.id ? session : item))
+          : [...state.sessions, session],
+        panelOrder: state.panelOrder.includes(session.id)
+          ? state.panelOrder
+          : [...state.panelOrder, session.id],
+        minimizedIds: state.minimizedIds.filter((id) => id !== session.id),
+        activeTerminalId: session.id,
+      };
+    }),
 
   loadSessions: async () => {
     try {
       const sessions = await desktopClient.terminals.list();
-      set((state) => ({
-        sessions,
-        activeTerminalId:
-          state.activeTerminalId && sessions.some((item) => item.id === state.activeTerminalId)
-            ? state.activeTerminalId
-            : (sessions[0]?.id ?? null),
-      }));
+      set((state) => {
+        const orderSet = new Set(state.panelOrder);
+        const mergedOrder = [
+          ...state.panelOrder.filter((id) => sessions.some((s) => s.id === id)),
+          ...sessions.filter((s) => !orderSet.has(s.id)).map((s) => s.id),
+        ];
+        return {
+          sessions,
+          panelOrder: mergedOrder,
+          activeTerminalId:
+            state.activeTerminalId && sessions.some((item) => item.id === state.activeTerminalId)
+              ? state.activeTerminalId
+              : (sessions[0]?.id ?? null),
+        };
+      });
     } catch (error) {
       set({
         error: error instanceof Error ? error.message : 'Failed to load terminal sessions.',
@@ -134,11 +272,8 @@ export const useTerminalStore = create<TerminalStoreState>((set, get) => ({
     set({ isCreating: true, error: null });
     try {
       const created = await desktopClient.terminals.create(request);
-      set((state) => ({
-        sessions: [...state.sessions, created],
-        activeTerminalId: created.id,
-        isCreating: false,
-      }));
+      get().registerLaunchedSession(created);
+      set({ isCreating: false });
       return created;
     } catch (error) {
       set({
@@ -179,7 +314,8 @@ export const useTerminalStore = create<TerminalStoreState>((set, get) => ({
       pendingOutputBuffers.delete(terminalId);
       outputListeners.delete(terminalId);
 
-      const { sessions, activeTerminalId } = get();
+      const { sessions, activeTerminalId, panelOrder, minimizedIds, maximizedId, panelWeights } =
+        get();
       const index = sessions.findIndex((item) => item.id === terminalId);
       const remaining = sessions.filter((item) => item.id !== terminalId);
 
@@ -189,9 +325,16 @@ export const useTerminalStore = create<TerminalStoreState>((set, get) => ({
         nextActiveId = fallback ? fallback.id : null;
       }
 
+      const nextWeights = { ...panelWeights };
+      delete nextWeights[terminalId];
+
       set({
         sessions: remaining,
         activeTerminalId: nextActiveId,
+        panelOrder: panelOrder.filter((id) => id !== terminalId),
+        minimizedIds: minimizedIds.filter((id) => id !== terminalId),
+        maximizedId: maximizedId === terminalId ? null : maximizedId,
+        panelWeights: nextWeights,
       });
     } catch (error) {
       set({

@@ -11,6 +11,13 @@ import type {
   TerminalStatusEvent,
   WriteTerminalRequest,
 } from '@shared/types';
+import { mergeTerminalEnv } from '../../platform/envHelper';
+import { getCandidateDirectories } from '../../platform/executableResolver';
+import {
+  buildPtyPlatformOptions,
+  terminatePtyHandle,
+} from '../../platform/processLifecycle';
+import { buildShellLaunchArgs } from '../../platform/shellDetector';
 import { AppLogger } from '../logging/logger';
 import type { PreferencesService } from '../persistence/preferencesService';
 
@@ -33,6 +40,7 @@ export interface PtySpawnOptions {
   rows: number;
   cwd: string;
   env: Record<string, string>;
+  useConpty?: boolean;
 }
 
 export type PtySpawnFn = (
@@ -61,18 +69,6 @@ function defaultPtySpawn(
   return pty.spawn(file, args, options);
 }
 
-function buildSanitizedTerminalEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === 'string') {
-      env[key] = value;
-    }
-  }
-  env.TERM = 'xterm-256color';
-  env.COLORTERM = 'truecolor';
-  return env;
-}
-
 function clampCols(value: number | undefined): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return 80;
@@ -88,8 +84,8 @@ function clampRows(value: number | undefined): number {
 }
 
 /**
- * Owns independent node-pty OS shell processes in the Electron main process.
- * Terminal sessions survive UI tab switches until explicitly killed or exited.
+ * Owns independent node-pty OS shell/CLI processes in the Electron main process.
+ * Terminal sessions survive UI tab, filter, and layout switches until explicitly killed or exited.
  */
 export class TerminalManager {
   private readonly logger = new AppLogger('terminal:manager');
@@ -108,6 +104,7 @@ export class TerminalManager {
     const shell = request.shell?.trim() || preferences.terminal.defaultShell;
     const cols = clampCols(request.cols);
     const rows = clampRows(request.rows);
+    const providerId = request.providerId ?? 'shell';
 
     const stats = await fs.stat(cwd).catch(() => null);
     if (!stats || !stats.isDirectory()) {
@@ -131,20 +128,30 @@ export class TerminalManager {
       exitCode: null,
       exitSignal: null,
       projectId: request.projectId ?? null,
+      providerId,
+      accountProfileId: request.accountProfileId ?? null,
+      conversationId: request.conversationId ?? null,
       createdAt: now,
       lastActiveAt: now,
     };
 
-    const shellArgs = process.platform === 'win32' ? [] : ['-l'];
+    const launchArgs =
+      request.args !== undefined ? request.args : buildShellLaunchArgs(shell);
 
     let ptyHandle: PtyProcessHandle;
     try {
-      ptyHandle = this.spawnPty(shell, shellArgs, {
+      ptyHandle = this.spawnPty(shell, launchArgs, {
         name: 'xterm-256color',
         cols,
         rows,
         cwd,
-        env: buildSanitizedTerminalEnv(),
+        env: mergeTerminalEnv(
+          process.env,
+          request.envOverrides,
+          process.platform,
+          getCandidateDirectories(),
+        ),
+        ...buildPtyPlatformOptions(),
       });
     } catch (error) {
       session.status = 'errored';
@@ -152,10 +159,11 @@ export class TerminalManager {
         terminalId: id,
         shell,
         cwd,
+        providerId,
         error: error instanceof Error ? error.message : String(error),
       });
       throw new Error(
-        `Failed to start shell "${shell}": ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to start "${shell}": ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
@@ -192,6 +200,8 @@ export class TerminalManager {
       pid: session.pid,
       shell,
       cwd,
+      providerId,
+      accountProfileId: session.accountProfileId,
     });
 
     return { ...session };
@@ -301,9 +311,12 @@ export class TerminalManager {
       }
     }
 
-    if (killProcess && (managed.session.status === 'running' || managed.session.status === 'starting')) {
+    if (
+      killProcess &&
+      (managed.session.status === 'running' || managed.session.status === 'starting')
+    ) {
       try {
-        managed.pty.kill();
+        terminatePtyHandle(managed.pty);
       } catch (error) {
         this.logger.warn('Failed to kill PTY process cleanly', {
           terminalId: managed.session.id,

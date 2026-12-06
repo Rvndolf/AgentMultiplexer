@@ -1,13 +1,16 @@
-import { useEffect } from 'react';
+import { useEffect, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { ChevronDown, GripHorizontal } from 'lucide-react';
 import { NAV_SECTIONS } from '@shared/constants/ipc';
 import { PhasePlaceholder } from './components/PhasePlaceholder';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { AgentsWorkspaceView } from './features/agents/AgentsWorkspaceView';
 import { OverviewView } from './features/dashboard/OverviewView';
 import { ProjectsManagerView } from './features/projects/ProjectsManagerView';
 import { SettingsView } from './features/settings/SettingsView';
 import { TerminalWorkspace } from './features/terminals/TerminalWorkspace';
 import { ProjectWorkspaceView } from './features/workspace/ProjectWorkspaceView';
+import { useAgentStore } from './stores/useAgentStore';
 import { useAppStore } from './stores/useAppStore';
 import { useProjectStore } from './stores/useProjectStore';
 import { useTerminalStore } from './stores/useTerminalStore';
@@ -17,11 +20,13 @@ export function App() {
     activeSection,
     appInfo,
     preferences,
+    isSidebarCollapsed,
     isLoading,
     isSavingSettings,
     error,
     settingsSavedMessage,
     setActiveSection,
+    toggleSidebarCollapsed,
     clearError,
     initialize,
     updatePreferences,
@@ -40,10 +45,23 @@ export function App() {
     projects,
     activeProjectId,
     isBottomTerminalOpen,
+    workspaceTerminalHeight,
+    setWorkspaceTerminalHeight,
+    toggleBottomTerminal,
     loadProjects,
     initWorkspaceBridge,
     selectActiveProject,
   } = useProjectStore();
+
+  const {
+    providers,
+    accounts,
+    shells,
+    error: agentError,
+    clearError: clearAgentError,
+    initializeAgentWorkspace,
+    launchProviderTerminal,
+  } = useAgentStore();
 
   useEffect(() => {
     void initialize();
@@ -51,12 +69,20 @@ export function App() {
     const unsubWorkspace = initWorkspaceBridge();
     void loadSessions();
     void loadProjects();
+    void initializeAgentWorkspace();
 
     return () => {
       unsubTerminals();
       unsubWorkspace();
     };
-  }, [initialize, initEventBridge, initWorkspaceBridge, loadSessions, loadProjects]);
+  }, [
+    initialize,
+    initEventBridge,
+    initWorkspaceBridge,
+    loadSessions,
+    loadProjects,
+    initializeAgentWorkspace,
+  ]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -107,12 +133,43 @@ export function App() {
     activeSection === 'workspace' && activeProject !== null && isBottomTerminalOpen;
   const showTerminalContainer = showFullTerminals || showWorkspaceTerminalDrawer;
 
+  const handleStartSplitDrag = (event: ReactMouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = workspaceTerminalHeight;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const deltaY = startY - moveEvent.clientY;
+      setWorkspaceTerminalHeight(startHeight + deltaY);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const handleSplitKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setWorkspaceTerminalHeight(workspaceTerminalHeight + 24);
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setWorkspaceTerminalHeight(workspaceTerminalHeight - 24);
+    }
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0b0d10] text-zinc-100">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
         appInfo={appInfo}
+        collapsed={isSidebarCollapsed}
+        onToggleCollapse={() => void toggleSidebarCollapsed()}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -171,6 +228,14 @@ export function App() {
                   />
                 )}
 
+                {activeSection === 'agents' && (
+                  <AgentsWorkspaceView
+                    activeProject={activeProject}
+                    onBrowseDirectory={browseDirectory}
+                    onNavigateToTerminals={() => setActiveSection('terminals')}
+                  />
+                )}
+
                 {activeSection === 'projects' && (
                   <ProjectsManagerView
                     onBrowseDirectory={browseDirectory}
@@ -189,26 +254,73 @@ export function App() {
                   />
                 )}
 
-                {(activeSection === 'agents' || activeSection === 'tasks') && (
-                  <PhasePlaceholder section={activeSection} />
-                )}
+                {activeSection === 'tasks' && <PhasePlaceholder />}
               </div>
+
+              {showWorkspaceTerminalDrawer && (
+                <div className="flex items-center gap-2 px-5 pb-1">
+                  <div
+                    role="separator"
+                    tabIndex={0}
+                    aria-orientation="horizontal"
+                    aria-label="Resize workspace terminal panel"
+                    aria-valuemin={140}
+                    aria-valuemax={680}
+                    aria-valuenow={workspaceTerminalHeight}
+                    onMouseDown={handleStartSplitDrag}
+                    onKeyDown={handleSplitKeyDown}
+                    title="Drag to resize workspace and terminal panels (Arrow Up/Down)"
+                    className="flex h-2.5 flex-1 cursor-row-resize items-center justify-center rounded border border-white/[0.06] bg-[#11141b] text-zinc-500 hover:border-sky-500/40 hover:text-zinc-300 focus:border-sky-500/50 focus:outline-none"
+                  >
+                    <GripHorizontal className="h-3 w-3" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={toggleBottomTerminal}
+                    title="Collapse bottom terminal panel"
+                    aria-label="Collapse bottom terminal panel"
+                    className="inline-flex h-4 items-center rounded border border-white/[0.06] bg-[#11141b] px-1.5 text-[10px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                  >
+                    <ChevronDown className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
 
               {/* Single persistent TerminalWorkspace mount shared by Terminals & Workspace drawer */}
               <div
+                style={
+                  showWorkspaceTerminalDrawer
+                    ? { height: `${workspaceTerminalHeight}px` }
+                    : undefined
+                }
                 className={
                   !showTerminalContainer
                     ? 'hidden'
                     : showFullTerminals
                       ? 'min-h-0 flex-1 p-5'
-                      : 'h-64 shrink-0 px-5 pb-4'
+                      : 'shrink-0 px-5 pb-4'
                 }
               >
                 <TerminalWorkspace
                   preferences={preferences}
                   activeProject={activeProject}
                   projects={projects}
+                  providers={providers}
+                  accounts={accounts}
+                  shells={shells}
+                  agentError={agentError}
+                  onClearAgentError={clearAgentError}
                   onBrowseDirectory={browseDirectory}
+                  onLaunchProviderTerminal={(params) =>
+                    launchProviderTerminal({
+                      providerId: params.providerId,
+                      accountProfileId: params.accountProfileId,
+                      projectId: params.projectId,
+                      ...(params.workingDirectory
+                        ? { workingDirectory: params.workingDirectory }
+                        : {}),
+                    })
+                  }
                 />
               </div>
             </>

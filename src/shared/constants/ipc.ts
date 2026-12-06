@@ -20,6 +20,7 @@ export type NavSection = (typeof NAV_SECTIONS)[number];
 export const IPC_CHANNELS = {
   // App & Preferences
   APP_GET_INFO: 'app:get-info',
+  APP_DETECT_SHELLS: 'app:detect-shells',
   SETTINGS_GET: 'settings:get',
   SETTINGS_UPDATE: 'settings:update',
   DIALOG_SELECT_DIRECTORY: 'dialog:select-directory',
@@ -35,13 +36,18 @@ export const IPC_CHANNELS = {
   TERMINAL_EXIT: 'terminal:exit',
   TERMINAL_STATUS: 'terminal:status',
 
-  // Agents (Phase 3B)
-  AGENT_DETECT_PROVIDERS: 'agent:detect-providers',
-  AGENT_LIST_SESSIONS: 'agent:list-sessions',
-  AGENT_LAUNCH: 'agent:launch',
-  AGENT_STOP: 'agent:stop',
-  AGENT_SEND_INPUT: 'agent:send-input',
-  AGENT_EVENT: 'agent:event',
+  // Providers, Accounts & Conversations (Phase 3B)
+  PROVIDER_DETECT_ALL: 'provider:detect-all',
+  PROVIDER_LAUNCH_TERMINAL: 'provider:launch-terminal',
+  ACCOUNT_LIST: 'account:list',
+  ACCOUNT_ADD: 'account:add',
+  ACCOUNT_UPDATE: 'account:update',
+  ACCOUNT_REMOVE: 'account:remove',
+  ACCOUNT_CHECK_STATUS: 'account:check-status',
+  ACCOUNT_LAUNCH_LOGIN: 'account:launch-login',
+  CONVERSATION_LIST: 'conversation:list',
+  CONVERSATION_DISCOVER: 'conversation:discover',
+  CONVERSATION_RESUME: 'conversation:resume',
 
   // Tasks (Phase 4)
   TASK_LIST: 'task:list',
@@ -63,6 +69,10 @@ export const IPC_CHANNELS = {
   PROJECT_CREATE_WORKTREE: 'project:create-worktree',
   WORKSPACE_LIST_DIR: 'workspace:list-dir',
   WORKSPACE_READ_FILE: 'workspace:read-file',
+  WORKSPACE_WRITE_FILE: 'workspace:write-file',
+  WORKSPACE_CREATE_ENTRY: 'workspace:create-entry',
+  WORKSPACE_RENAME_ENTRY: 'workspace:rename-entry',
+  WORKSPACE_DELETE_ENTRY: 'workspace:delete-entry',
   WORKSPACE_GIT_CHANGES: 'workspace:git-changes',
   WORKSPACE_GIT_DIFF: 'workspace:git-diff',
   WORKSPACE_WATCH_PROJECT: 'workspace:watch-project',

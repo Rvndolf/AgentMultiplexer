@@ -14,11 +14,14 @@ This directory records key engineering decisions made for **AgentMultiplexer** s
 | ADR-004 | Narrow Phase-Scoped Preload Bridge | Phase 1 | Accepted |
 | ADR-005 | Atomic JSON Persistence Behind `StorageRepository<T>` | Phase 1 | Accepted |
 | ADR-006 | Environment-Aware Content Security Policy via `webRequest` | Phase 1 | Accepted |
-| ADR-007 | Provider-Independent Agent Adapter Architecture | Master Update | Proposed (Phase 3) |
-| ADR-008 | Separation of Account Profiles, Agent Instances, Processes, Terminals, and Conversations | Master Update | Proposed (Phase 3) |
+| ADR-007 | Provider-Independent Agent Adapter Architecture | Phase 3B | Accepted |
+| ADR-008 | Separation of Account Profiles, Agent Instances, Processes, Terminals, and Conversations | Phase 3B | Accepted |
 | ADR-009 | Central Chat as an Orchestration Interface Rather Than a Merged Provider Conversation | Master Update | Proposed (Phase 4) |
 | ADR-010 | Minimal Phase 1 Branding Migration (`AgentDock` -> `AgentMultiplexer`) Before Phase 2 | Phase 2 Prep | Accepted |
 | ADR-011 | Single-Mount Persistent Terminal Workspace Shared Across Workspace Drawer and Terminals View | Phase 3A | Accepted |
+| ADR-012 | First-Class Versioned Context Manager & Structured Handoffs | Master Update | Proposed (Phase 4) |
+| ADR-013 | Non-Destructive Multi-Terminal Layout State (`All Terminals` Grid/Minimize/Maximize/Reorder) | Phase 3B | Accepted |
+| ADR-014 | Dedicated Platform Compatibility Layer (`src/main/platform/`) for macOS, Windows & Linux | Phase 3B | Accepted |
 
 ---
 
@@ -76,3 +79,18 @@ This directory records key engineering decisions made for **AgentMultiplexer** s
 - **Context**: Phase 3A introduces a `Workspace` view with a collapsible bottom terminal drawer alongside the dedicated `Terminals` view. Mounting `<TerminalWorkspace />` twice would duplicate `xterm.js` instances and conflict with `outputListeners` per `terminalId`.
 - **Decision**: Render `<TerminalWorkspace />` once in `App.tsx` and toggle its container between `hidden`, bottom-drawer (`h-64`), and full-height (`flex-1`) states without altering its React tree position.
 - **Consequences**: Switching between `Workspace`, `Terminals`, `Overview`, and `Settings` preserves every `xterm.js` scrollback buffer and `node-pty` OS process with zero restarts.
+
+## ADR-012: First-Class Versioned Context Manager & Structured Handoffs
+- **Context**: Native CLI conversations cannot have their private internal memory copied across providers (Antigravity, Gemini CLI, OpenCode).
+- **Decision**: Maintain a project-scoped, versioned `CentralizedContextManager` and explicit `ContextHandoffPackage` store populated from accessible terminal output, task outcomes, and project files.
+- **Consequences**: Enables transparent cross-provider collaboration without fabricating resumed native sessions.
+
+## ADR-013: Non-Destructive Multi-Terminal Layout State
+- **Context**: Phase 3B adds grid layouts, panel resizing, minimizing, maximizing, and reordering in `All Terminals`. Unmounting React components on layout changes would destroy `xterm.js` buffers or reset PTYs.
+- **Decision**: Keep layout arrangement (`layoutMode`, `panelOrder`, `minimizedIds`, `maximizedId`) in `useTerminalStore` and style/hide `<TerminalViewport />` items under one stable parent container.
+- **Consequences**: Minimized terminals keep executing in the background and restore instantaneously with full history.
+
+## ADR-014: Dedicated Platform Compatibility Layer (`src/main/platform/`)
+- **Context**: AgentMultiplexer is initially developed on macOS `arm64`, but targets Windows (`x64`/`arm64`) and Linux alongside macOS. Scattering `process.platform` checks, POSIX shell flags (`['-l']`), `/bin/zsh` fallbacks, `/dev/null` diff args, or `/opt/homebrew/` assumptions across services creates brittle platform bugs.
+- **Decision**: Introduce `src/main/platform/` (`platformInfo`, `shellDetector`, `executableResolver`, `envHelper`, `pathHelper`, `processLifecycle`) so all OS-specific shell, ConPTY/PTY, executable lookup, environment casing, path normalization, and process-tree termination logic resides in one infrastructure boundary—keeping Orchestrator, Context Manager, Roles, Task Management, and React UI completely OS-agnostic.
+- **Consequences**: Minimal targeted refactor of Phase 1–3A platform touchpoints without rewriting working systems, cleanly enabling Windows ConPTY/Git Bash, macOS Zsh/Bash, and Linux shells.

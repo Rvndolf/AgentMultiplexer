@@ -1,27 +1,44 @@
 import type {
+  AccountProfile,
   AddProjectInput,
   AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ConversationRecord,
+  CreateAccountProfileInput,
+  CreateEntryRequest,
+  CreateEntryResult,
   CreateTerminalRequest,
+  DeleteEntryRequest,
+  DetectedShellOption,
+  DiscoveredNativeConversation,
   GitDiffRequest,
   GitDiffResult,
   GitWorkingTreeStatus,
   IpcResult,
+  LaunchProviderTerminalRequest,
   ListDirectoryRequest,
   ListDirectoryResult,
   ProjectMetadata,
   ProjectRegistryState,
+  ProviderId,
+  ProviderInfo,
   ReadFileRequest,
   ReadFileResult,
+  RenameEntryRequest,
+  RenameEntryResult,
+  ResumeConversationRequest,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
   TerminalStatusEvent,
   UnsubscribeFn,
+  UpdateAccountProfileInput,
   WorkspaceChangedEvent,
   WorkspaceGitStatusResult,
+  WriteFileRequest,
+  WriteFileResult,
 } from '@shared/types';
 
 function getBridge(): AgentMultiplexerApi {
@@ -55,6 +72,30 @@ function getWorkspaceBridge() {
   return workspace;
 }
 
+function getProvidersBridge() {
+  const providers = getBridge().providers;
+  if (!providers) {
+    throw new Error('Provider IPC bridge is unavailable.');
+  }
+  return providers;
+}
+
+function getAccountsBridge() {
+  const accounts = getBridge().accounts;
+  if (!accounts) {
+    throw new Error('Account IPC bridge is unavailable.');
+  }
+  return accounts;
+}
+
+function getConversationsBridge() {
+  const conversations = getBridge().conversations;
+  if (!conversations) {
+    throw new Error('Conversation IPC bridge is unavailable.');
+  }
+  return conversations;
+}
+
 function unwrapResult<T>(result: IpcResult<T>): T {
   if (!result.ok) {
     const detail = result.error.details ? ` (${result.error.details})` : '';
@@ -71,6 +112,11 @@ export const desktopClient = {
 
   async selectDirectory(defaultPath?: string): Promise<string | null> {
     const res = await getBridge().app.selectDirectory(defaultPath);
+    return unwrapResult(res);
+  },
+
+  async detectShells(): Promise<DetectedShellOption[]> {
+    const res = await getBridge().app.detectShells();
     return unwrapResult(res);
   },
 
@@ -164,6 +210,38 @@ export const desktopClient = {
       return unwrapResult(res);
     },
 
+    async writeFile(request: WriteFileRequest): Promise<WriteFileResult> {
+      const bridge = getWorkspaceBridge();
+      if (!bridge.writeFile) {
+        throw new Error('Workspace file editing is unavailable in this bridge.');
+      }
+      return unwrapResult(await bridge.writeFile(request));
+    },
+
+    async createEntry(request: CreateEntryRequest): Promise<CreateEntryResult> {
+      const bridge = getWorkspaceBridge();
+      if (!bridge.createEntry) {
+        throw new Error('Workspace entry creation is unavailable in this bridge.');
+      }
+      return unwrapResult(await bridge.createEntry(request));
+    },
+
+    async renameEntry(request: RenameEntryRequest): Promise<RenameEntryResult> {
+      const bridge = getWorkspaceBridge();
+      if (!bridge.renameEntry) {
+        throw new Error('Workspace entry rename is unavailable in this bridge.');
+      }
+      return unwrapResult(await bridge.renameEntry(request));
+    },
+
+    async deleteEntry(request: DeleteEntryRequest): Promise<void> {
+      const bridge = getWorkspaceBridge();
+      if (!bridge.deleteEntry) {
+        throw new Error('Workspace entry deletion is unavailable in this bridge.');
+      }
+      unwrapResult(await bridge.deleteEntry(request));
+    },
+
     async getGitChanges(projectId: string): Promise<WorkspaceGitStatusResult> {
       const res = await getWorkspaceBridge().getGitChanges(projectId);
       return unwrapResult(res);
@@ -181,6 +259,74 @@ export const desktopClient = {
 
     onChanged(listener: (event: WorkspaceChangedEvent) => void): UnsubscribeFn {
       return getWorkspaceBridge().onChanged(listener);
+    },
+  },
+
+  providers: {
+    async detectAll(): Promise<ProviderInfo[]> {
+      const res = await getProvidersBridge().detectAll();
+      return unwrapResult(res);
+    },
+
+    async launchTerminal(request: LaunchProviderTerminalRequest): Promise<TerminalSession> {
+      const res = await getProvidersBridge().launchTerminal(request);
+      return unwrapResult(res);
+    },
+  },
+
+  accounts: {
+    async list(providerId?: ProviderId): Promise<AccountProfile[]> {
+      const res = await getAccountsBridge().list(providerId);
+      return unwrapResult(res);
+    },
+
+    async add(input: CreateAccountProfileInput): Promise<AccountProfile> {
+      const res = await getAccountsBridge().add(input);
+      return unwrapResult(res);
+    },
+
+    async update(input: UpdateAccountProfileInput): Promise<AccountProfile> {
+      const res = await getAccountsBridge().update(input);
+      return unwrapResult(res);
+    },
+
+    async remove(accountId: string): Promise<void> {
+      const res = await getAccountsBridge().remove(accountId);
+      unwrapResult(res);
+    },
+
+    async checkStatus(accountId: string): Promise<AccountProfile> {
+      const res = await getAccountsBridge().checkStatus(accountId);
+      return unwrapResult(res);
+    },
+
+    async launchLogin(accountId: string): Promise<TerminalSession> {
+      const res = await getAccountsBridge().launchLogin(accountId);
+      return unwrapResult(res);
+    },
+  },
+
+  conversations: {
+    async list(providerId?: ProviderId): Promise<ConversationRecord[]> {
+      const res = await getConversationsBridge().list(providerId);
+      return unwrapResult(res);
+    },
+
+    async discover(request: {
+      providerId: ProviderId;
+      workingDirectory?: string;
+      accountProfileId?: string | null;
+    }): Promise<DiscoveredNativeConversation[]> {
+      const res = await getConversationsBridge().discover(request);
+      return unwrapResult(res);
+    },
+
+    async resume(request: ResumeConversationRequest): Promise<{
+      terminal: TerminalSession;
+      conversation: ConversationRecord;
+    }> {
+      const res = await getConversationsBridge().resume(request);
+      return unwrapResult(res);
     },
   },
 };

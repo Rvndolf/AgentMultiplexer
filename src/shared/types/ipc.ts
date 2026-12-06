@@ -1,13 +1,25 @@
+import type {
+  AccountProfile,
+  CreateAccountProfileInput,
+  UpdateAccountProfileInput,
+} from './account';
+import type {
+  LaunchProviderTerminalRequest,
+  ProviderId,
+  ProviderInfo,
+} from './agent';
 import type { AppInfo, IpcResult } from './common';
 import type {
-  AgentLaunchConfig,
-  AgentOutputEvent,
-  AgentProviderStatus,
-  AgentSession,
-} from './agent';
+  ConversationRecord,
+  DiscoveredNativeConversation,
+  ResumeConversationRequest,
+} from './conversation';
 import type {
   AddProjectInput,
+  CreateEntryRequest,
+  CreateEntryResult,
   CreateWorktreeInput,
+  DeleteEntryRequest,
   GitDiffRequest,
   GitDiffResult,
   GitWorkingTreeStatus,
@@ -18,8 +30,12 @@ import type {
   ProjectWorktreeInfo,
   ReadFileRequest,
   ReadFileResult,
+  RenameEntryRequest,
+  RenameEntryResult,
   WorkspaceChangedEvent,
   WorkspaceGitStatusResult,
+  WriteFileRequest,
+  WriteFileResult,
 } from './project';
 import type {
   AppPreferences,
@@ -46,6 +62,13 @@ import type {
 
 export type UnsubscribeFn = () => void;
 
+export interface DetectedShellOption {
+  id: string;
+  label: string;
+  executable: string;
+  args: string[];
+}
+
 /**
  * Narrow preload bridge API exposed on window.agentMultiplexer via contextBridge.
  * No raw Node.js primitives, filesystem handles, or credentials are exposed.
@@ -54,6 +77,7 @@ export interface AgentMultiplexerApi {
   app: {
     getInfo(): Promise<IpcResult<AppInfo>>;
     selectDirectory(defaultPath?: string): Promise<IpcResult<string | null>>;
+    detectShells(): Promise<IpcResult<DetectedShellOption[]>>;
   };
   settings: {
     get(): Promise<IpcResult<AppPreferences>>;
@@ -81,18 +105,38 @@ export interface AgentMultiplexerApi {
   workspace?: {
     listDirectory(request: ListDirectoryRequest): Promise<IpcResult<ListDirectoryResult>>;
     readFile(request: ReadFileRequest): Promise<IpcResult<ReadFileResult>>;
+    writeFile?: (request: WriteFileRequest) => Promise<IpcResult<WriteFileResult>>;
+    createEntry?: (request: CreateEntryRequest) => Promise<IpcResult<CreateEntryResult>>;
+    renameEntry?: (request: RenameEntryRequest) => Promise<IpcResult<RenameEntryResult>>;
+    deleteEntry?: (request: DeleteEntryRequest) => Promise<IpcResult<void>>;
     getGitChanges(projectId: string): Promise<IpcResult<WorkspaceGitStatusResult>>;
     getGitDiff(request: GitDiffRequest): Promise<IpcResult<GitDiffResult>>;
     watchProject(projectId: string | null): Promise<IpcResult<void>>;
     onChanged(listener: (event: WorkspaceChangedEvent) => void): UnsubscribeFn;
   };
-  agents?: {
-    detectProviders(): Promise<IpcResult<AgentProviderStatus[]>>;
-    listSessions(): Promise<IpcResult<AgentSession[]>>;
-    launch(config: AgentLaunchConfig): Promise<IpcResult<AgentSession>>;
-    stop(sessionId: string): Promise<IpcResult<void>>;
-    sendInput(sessionId: string, input: string): Promise<IpcResult<void>>;
-    onEvent(listener: (event: AgentOutputEvent) => void): UnsubscribeFn;
+  providers?: {
+    detectAll(): Promise<IpcResult<ProviderInfo[]>>;
+    launchTerminal(request: LaunchProviderTerminalRequest): Promise<IpcResult<TerminalSession>>;
+  };
+  accounts?: {
+    list(providerId?: ProviderId): Promise<IpcResult<AccountProfile[]>>;
+    add(input: CreateAccountProfileInput): Promise<IpcResult<AccountProfile>>;
+    update(input: UpdateAccountProfileInput): Promise<IpcResult<AccountProfile>>;
+    remove(accountId: string): Promise<IpcResult<void>>;
+    checkStatus(accountId: string): Promise<IpcResult<AccountProfile>>;
+    launchLogin(accountId: string): Promise<IpcResult<TerminalSession>>;
+  };
+  conversations?: {
+    list(providerId?: ProviderId): Promise<IpcResult<ConversationRecord[]>>;
+    discover(request: {
+      providerId: ProviderId;
+      workingDirectory?: string;
+      accountProfileId?: string | null;
+    }): Promise<IpcResult<DiscoveredNativeConversation[]>>;
+    resume(request: ResumeConversationRequest): Promise<IpcResult<{
+      terminal: TerminalSession;
+      conversation: ConversationRecord;
+    }>>;
   };
   tasks?: {
     list(): Promise<IpcResult<TaskRecord[]>>;

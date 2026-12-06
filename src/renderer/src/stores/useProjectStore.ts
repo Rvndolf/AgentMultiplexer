@@ -19,6 +19,11 @@ export type WorkspaceViewerTab =
       title: string;
       loading: boolean;
       fileResult: ReadFileResult | null;
+      draftContent: string;
+      savedContent: string;
+      isDirty: boolean;
+      isSaving: boolean;
+      externalModifiedWhileDirty?: boolean;
       error: string | null;
     }
   | {
@@ -32,6 +37,24 @@ export type WorkspaceViewerTab =
       diffResult: GitDiffResult | null;
       error: string | null;
     };
+
+const TERMINAL_HEIGHT_STORAGE_KEY = 'agentmux.workspaceTerminalHeight';
+const DEFAULT_TERMINAL_HEIGHT = 260;
+
+function readInitialTerminalHeight(): number {
+  try {
+    const raw = window.localStorage.getItem(TERMINAL_HEIGHT_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 140 && parsed <= 680) {
+        return Math.round(parsed);
+      }
+    }
+  } catch {
+    // Ignore unavailable storage
+  }
+  return DEFAULT_TERMINAL_HEIGHT;
+}
 
 function fileTabId(projectId: string, relativePath: string): string {
   return `file::${projectId}::${relativePath}`;
@@ -57,12 +80,14 @@ interface ProjectStoreState {
   activeTabId: string | null;
   sidebarTab: 'files' | 'git';
   isBottomTerminalOpen: boolean;
+  workspaceTerminalHeight: number;
   isLoading: boolean;
   error: string | null;
 
   clearError: () => void;
   setSidebarTab: (tab: 'files' | 'git') => void;
   toggleBottomTerminal: () => void;
+  setWorkspaceTerminalHeight: (heightPx: number) => void;
   initWorkspaceBridge: () => UnsubscribeFn;
   loadProjects: () => Promise<void>;
   addProjectPath: (rootPath: string, name?: string) => Promise<ProjectMetadata | null>;
@@ -75,6 +100,12 @@ interface ProjectStoreState {
   refreshActiveWorkspace: () => Promise<void>;
   openFileTab: (relativePath: string) => Promise<void>;
   openDiffTab: (relativePath: string, staged?: boolean) => Promise<void>;
+  updateFileDraft: (tabId: string, content: string) => void;
+  revertFileDraft: (tabId: string) => void;
+  saveFileTab: (tabId: string) => Promise<boolean>;
+  createEntry: (relativePath: string, kind: 'file' | 'directory', content?: string) => Promise<boolean>;
+  renameEntry: (oldRelativePath: string, newRelativePath: string) => Promise<boolean>;
+  deleteEntry: (relativePath: string) => Promise<boolean>;
   selectTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
 }
@@ -90,6 +121,7 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   activeTabId: null,
   sidebarTab: 'files',
   isBottomTerminalOpen: true,
+  workspaceTerminalHeight: readInitialTerminalHeight(),
   isLoading: false,
   error: null,
 
@@ -99,6 +131,16 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
 
   toggleBottomTerminal: () =>
     set((state) => ({ isBottomTerminalOpen: !state.isBottomTerminalOpen })),
+
+  setWorkspaceTerminalHeight: (heightPx) => {
+    const clamped = Math.max(140, Math.min(680, Math.round(heightPx)));
+    set({ workspaceTerminalHeight: clamped });
+    try {
+      window.localStorage.setItem(TERMINAL_HEIGHT_STORAGE_KEY, String(clamped));
+    } catch {
+      // Ignore unavailable storage
+    }
+  },
 
   initWorkspaceBridge: () => {
     return desktopClient.workspace.onChanged((event: WorkspaceChangedEvent) => {
@@ -389,6 +431,11 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
               title,
               loading: true,
               fileResult: null,
+              draftContent: '',
+              savedContent: '',
+              isDirty: false,
+              isSaving: false,
+              externalModifiedWhileDirty: false,
               error: null,
             },
           ];
@@ -400,12 +447,33 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
         projectId: activeProjectId,
         relativePath,
       });
+      const diskContent = fileResult.content ?? '';
       set((prev) => ({
-        openTabs: prev.openTabs.map((t) =>
-          t.id === id && t.kind === 'file'
-            ? { ...t, loading: false, fileResult, error: null }
-            : t,
-        ),
+        openTabs: prev.openTabs.map((t) => {
+          if (t.id !== id || t.kind !== 'file') {
+            return t;
+          }
+          if (t.isDirty) {
+            return {
+              ...t,
+              loading: false,
+              fileResult,
+              externalModifiedWhileDirty: diskContent !== t.savedContent,
+              savedContent: diskContent,
+              error: null,
+            };
+          }
+          return {
+            ...t,
+            loading: false,
+            fileResult,
+            draftContent: diskContent,
+            savedContent: diskContent,
+            isDirty: false,
+            externalModifiedWhileDirty: false,
+            error: null,
+          };
+        }),
       }));
     } catch (error) {
       set((prev) => ({
@@ -479,6 +547,227 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
             : t,
         ),
       }));
+    }
+  },
+
+  updateFileDraft: (tabId, content) => {
+    set((prev) => ({
+      openTabs: prev.openTabs.map((t) =>
+        t.id === tabId && t.kind === 'file'
+          ? {
+              ...t,
+              draftContent: content,
+              isDirty: content !== t.savedContent,
+            }
+          : t,
+      ),
+    }));
+  },
+
+  revertFileDraft: (tabId) => {
+    set((prev) => ({
+      openTabs: prev.openTabs.map((t) =>
+        t.id === tabId && t.kind === 'file'
+          ? {
+              ...t,
+              draftContent: t.savedContent,
+              isDirty: false,
+              externalModifiedWhileDirty: false,
+            }
+          : t,
+      ),
+    }));
+  },
+
+  saveFileTab: async (tabId) => {
+    const tab = get().openTabs.find((t) => t.id === tabId);
+    if (!tab || tab.kind !== 'file') {
+      return false;
+    }
+
+    set((prev) => ({
+      error: null,
+      openTabs: prev.openTabs.map((t) =>
+        t.id === tabId && t.kind === 'file' ? { ...t, isSaving: true } : t,
+      ),
+    }));
+
+    try {
+      const result = await desktopClient.workspace.writeFile({
+        projectId: tab.projectId,
+        relativePath: tab.relativePath,
+        content: tab.draftContent,
+      });
+
+      set((prev) => ({
+        openTabs: prev.openTabs.map((t) =>
+          t.id === tabId && t.kind === 'file'
+            ? {
+                ...t,
+                isSaving: false,
+                isDirty: false,
+                savedContent: t.draftContent,
+                externalModifiedWhileDirty: false,
+                fileResult: t.fileResult
+                  ? {
+                      ...t.fileResult,
+                      content: t.draftContent,
+                      sizeBytes: result.sizeBytes,
+                    }
+                  : t.fileResult,
+              }
+            : t,
+        ),
+      }));
+
+      await get().loadGitChanges(tab.projectId);
+      return true;
+    } catch (error) {
+      set((prev) => ({
+        error: error instanceof Error ? error.message : 'Failed to save file.',
+        openTabs: prev.openTabs.map((t) =>
+          t.id === tabId && t.kind === 'file' ? { ...t, isSaving: false } : t,
+        ),
+      }));
+      return false;
+    }
+  },
+
+  createEntry: async (relativePath, kind, content = '') => {
+    const { activeProjectId } = get();
+    if (!activeProjectId) {
+      return false;
+    }
+    set({ error: null });
+    try {
+      const created = await desktopClient.workspace.createEntry({
+        projectId: activeProjectId,
+        relativePath,
+        kind,
+        ...(kind === 'file' ? { content } : {}),
+      });
+      const parentParts = created.relativePath.split('/');
+      parentParts.pop();
+      const parentDir = parentParts.join('/');
+      if (parentDir) {
+        set((prev) => ({
+          expandedDirsByProject: {
+            ...prev.expandedDirsByProject,
+            [activeProjectId]: {
+              ...(prev.expandedDirsByProject[activeProjectId] ?? {}),
+              [parentDir]: true,
+            },
+          },
+        }));
+      }
+      await get().refreshActiveWorkspace();
+      if (created.kind === 'file') {
+        await get().openFileTab(created.relativePath);
+      }
+      return true;
+    } catch (error) {
+      set({
+        error: error instanceof Error ? error.message : 'Failed to create workspace entry.',
+      });
+      return false;
+    }
+  },
+
+  renameEntry: async (oldRelativePath, newRelativePath) => {
+    const { activeProjectId } = get();
+    if (!activeProjectId) {
+      return false;
+    }
+    set({ error: null });
+    try {
+      const renamed = await desktopClient.workspace.renameEntry({
+        projectId: activeProjectId,
+        oldRelativePath,
+        newRelativePath,
+      });
+
+      set((prev) => {
+        let nextActiveTabId = prev.activeTabId;
+        const nextTabs = prev.openTabs.map((tab) => {
+          if (tab.projectId !== activeProjectId || tab.kind !== 'file') {
+            return tab;
+          }
+          if (tab.relativePath === renamed.oldRelativePath) {
+            const newId = fileTabId(activeProjectId, renamed.newRelativePath);
+            if (prev.activeTabId === tab.id) {
+              nextActiveTabId = newId;
+            }
+            return {
+              ...tab,
+              id: newId,
+              relativePath: renamed.newRelativePath,
+              title: basenameOf(renamed.newRelativePath),
+            };
+          }
+          const prefix = `${renamed.oldRelativePath}/`;
+          if (tab.relativePath.startsWith(prefix)) {
+            const nextPath = `${renamed.newRelativePath}/${tab.relativePath.slice(prefix.length)}`;
+            const newId = fileTabId(activeProjectId, nextPath);
+            if (prev.activeTabId === tab.id) {
+              nextActiveTabId = newId;
+            }
+            return {
+              ...tab,
+              id: newId,
+              relativePath: nextPath,
+              title: basenameOf(nextPath),
+            };
+          }
+          return tab;
+        });
+        return { openTabs: nextTabs, activeTabId: nextActiveTabId };
+      });
+
+      await get().refreshActiveWorkspace();
+      return true;
+    } catch (error) {
+      set({
+        error: error instanceof Error ? error.message : 'Failed to rename entry.',
+      });
+      return false;
+    }
+  },
+
+  deleteEntry: async (relativePath) => {
+    const { activeProjectId } = get();
+    if (!activeProjectId) {
+      return false;
+    }
+    set({ error: null });
+    try {
+      await desktopClient.workspace.deleteEntry({
+        projectId: activeProjectId,
+        relativePath,
+      });
+
+      set((prev) => {
+        const prefix = `${relativePath}/`;
+        const remaining = prev.openTabs.filter(
+          (tab) =>
+            !(
+              tab.projectId === activeProjectId &&
+              (tab.relativePath === relativePath || tab.relativePath.startsWith(prefix))
+            ),
+        );
+        const nextActive =
+          prev.activeTabId && remaining.some((t) => t.id === prev.activeTabId)
+            ? prev.activeTabId
+            : (remaining[0]?.id ?? null);
+        return { openTabs: remaining, activeTabId: nextActive };
+      });
+
+      await get().refreshActiveWorkspace();
+      return true;
+    } catch (error) {
+      set({
+        error: error instanceof Error ? error.message : 'Failed to delete entry.',
+      });
+      return false;
     }
   },
 

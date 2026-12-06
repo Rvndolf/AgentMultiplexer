@@ -10,6 +10,7 @@ import type {
 } from '@shared/types';
 import { App } from '@renderer/App';
 import { useAppStore } from '@renderer/stores/useAppStore';
+import { useAgentStore } from '@renderer/stores/useAgentStore';
 import { useProjectStore } from '@renderer/stores/useProjectStore';
 import { useTerminalStore } from '@renderer/stores/useTerminalStore';
 
@@ -62,9 +63,26 @@ describe('AgentMultiplexer Shell & Settings', () => {
     useTerminalStore.setState({
       sessions: [],
       activeTerminalId: null,
+      providerFilter: 'all',
+      layoutMode: 'two-column',
+      previousLayoutMode: 'two-column',
+      panelOrder: [],
+      minimizedIds: [],
+      maximizedId: null,
+      panelWeights: {},
       isCreating: false,
       error: null,
       clearNonceById: {},
+    });
+
+    useAgentStore.setState({
+      providers: [],
+      shells: [],
+      accounts: [],
+      conversations: [],
+      discoveredByProvider: {},
+      isLoading: false,
+      error: null,
     });
 
     useProjectStore.setState({
@@ -99,6 +117,7 @@ describe('AgentMultiplexer Shell & Settings', () => {
       app: {
         getInfo: vi.fn(async () => ({ ok: true as const, data: mockAppInfo })),
         selectDirectory: vi.fn(async () => ({ ok: true as const, data: '/Users/dev/new-dir' })),
+        detectShells: vi.fn(async () => ({ ok: true as const, data: [] })),
       },
       settings: {
         get: vi.fn(async () => ({ ok: true as const, data: basePreferences })),
@@ -132,6 +151,23 @@ describe('AgentMultiplexer Shell & Settings', () => {
         getGitDiff: vi.fn(),
         watchProject: vi.fn(async () => ({ ok: true as const, data: undefined })),
         onChanged: () => () => {},
+      },
+      providers: {
+        detectAll: vi.fn(async () => ({ ok: true as const, data: [] })),
+        launchTerminal: vi.fn(),
+      },
+      accounts: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        add: vi.fn(),
+        update: vi.fn(),
+        remove: vi.fn(),
+        checkStatus: vi.fn(),
+        launchLogin: vi.fn(),
+      },
+      conversations: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        discover: vi.fn(async () => ({ ok: true as const, data: [] })),
+        resume: vi.fn(),
       },
     };
 

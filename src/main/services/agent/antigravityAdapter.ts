@@ -1,0 +1,214 @@
+import type {
+  AccountProfile,
+  DiscoveredNativeConversation,
+  ProviderCapabilities,
+  ProviderInfo,
+} from '@shared/types';
+import { resolveExecutable, runCliProbe } from '../../platform/executableResolver';
+import {
+  extractVersionString,
+  stripAnsi,
+  type ProviderAdapter,
+  type ProviderAvailabilityResult,
+  type ProviderBuildLaunchInput,
+  type ProviderLaunchSpec,
+} from './providerAdapter';
+
+const ANTIGRAVITY_CAPABILITIES: ProviderCapabilities = {
+  supportsInteractivePty: true,
+  supportsHeadlessJson: true,
+  supportsAcp: true,
+  supportsAccountProfiles: true,
+  supportsAuthLoginCommand: true,
+  supportsConversationDiscovery: true,
+  supportsNativeResume: true,
+  supportsCrossAccountResume: 'experimentally-observed',
+  supportsMcpConfig: true,
+  supportsModelSelection: true,
+  supportsAvailabilityReporting: true,
+};
+
+export function parseAgyConversationsOutput(raw: string): DiscoveredNativeConversation[] {
+  const lines = stripAnsi(raw)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const results: DiscoveredNativeConversation[] = [];
+  const uuidPattern = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+
+  for (const line of lines) {
+    const match = uuidPattern.exec(line);
+    if (!match) {
+      continue;
+    }
+    const nativeId = match[1]!;
+    const remainder = line.replace(nativeId, '').replace(/^[\s|:-]+/, '').trim();
+    results.push({
+      nativeConversationId: nativeId,
+      providerId: 'antigravity',
+      title: remainder || nativeId,
+      workingDirectory: null,
+      updatedAt: null,
+      accountIdHint: null,
+      source: 'cli-list',
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Antigravity CLI (agy) provider adapter.
+ * Verified against agy 1.5.25 flags: --conversation, --prompt-interactive,
+ * `agy conversations list`, `agy usage --output-format json`, and `agy acp --login`.
+ */
+export class AntigravityAdapter implements ProviderAdapter {
+  readonly providerId = 'antigravity' as const;
+  readonly displayName = 'Antigravity';
+
+  getCapabilities(): ProviderCapabilities {
+    return { ...ANTIGRAVITY_CAPABILITIES };
+  }
+
+  async detectCli(customPath?: string): Promise<ProviderInfo> {
+    const checkedAt = new Date().toISOString();
+    const binaryName = customPath?.trim() || 'agy';
+    const executablePath = await resolveExecutable(binaryName);
+
+    if (!executablePath) {
+      return {
+        providerId: this.providerId,
+        displayName: this.displayName,
+        installed: false,
+        version: null,
+        executablePath: null,
+        capabilities: this.getCapabilities(),
+        checkedAt,
+        errorMessage: `Antigravity CLI ("${binaryName}") was not found in PATH or standard install locations.`,
+      };
+    }
+
+    const probe = await runCliProbe(executablePath, ['--version']);
+    const version = extractVersionString(probe.stdout || probe.stderr);
+
+    return {
+      providerId: this.providerId,
+      displayName: this.displayName,
+      installed: true,
+      version,
+      executablePath,
+      capabilities: this.getCapabilities(),
+      checkedAt,
+      ...(probe.ok ? {} : { errorMessage: probe.stderr || 'Version probe returned non-zero status.' }),
+    };
+  }
+
+  async checkAccountStatus(
+    _account: AccountProfile,
+    envOverrides: Record<string, string>,
+    customPath?: string,
+  ): Promise<ProviderAvailabilityResult> {
+    const info = await this.detectCli(customPath);
+    if (!info.installed || !info.executablePath) {
+      return { availability: 'error', detail: info.errorMessage ?? 'agy CLI not installed.' };
+    }
+
+    const probe = await runCliProbe(
+      info.executablePath,
+      ['usage', '--output-format', 'json'],
+      { env: { ...process.env, ...envOverrides } as Record<string, string> },
+    );
+
+    const combined = `${probe.stdout}\n${probe.stderr}`.toLowerCase();
+    if (!probe.ok) {
+      if (combined.includes('login') || combined.includes('auth') || combined.includes('unauthenticated')) {
+        return { availability: 'unauthenticated', detail: 'Antigravity authentication required.' };
+      }
+      if (combined.includes('quota') || combined.includes('limit') || combined.includes('429')) {
+        return { availability: 'rate_limited', detail: 'Antigravity quota/rate limit reported by CLI.' };
+      }
+      return { availability: 'unknown', detail: probe.stderr.trim() || 'Usage status unavailable.' };
+    }
+
+    return {
+      availability: 'available',
+      detail: 'Authenticated CLI responded normally.',
+    };
+  }
+
+  async buildLoginSpec(
+    workingDirectory: string,
+    account: AccountProfile,
+    envOverrides: Record<string, string>,
+    customPath?: string,
+  ): Promise<ProviderLaunchSpec> {
+    const info = await this.detectCli(customPath);
+    if (!info.installed || !info.executablePath) {
+      throw new Error(info.errorMessage ?? 'Antigravity CLI is not installed.');
+    }
+
+    // Supported interactive login: `agy acp --login` (or `agy` interactive auth).
+    // Include --app-data-dir when user configured an isolated profile directory.
+    const args = ['acp', '--login'];
+    if (account.authMode === 'cli-profile-dir' && account.profilePath) {
+      args.push('--app-data-dir', account.profilePath);
+    }
+
+    return {
+      executable: info.executablePath,
+      args,
+      envOverrides,
+      cwd: workingDirectory,
+    };
+  }
+
+  async buildLaunchSpec(input: ProviderBuildLaunchInput): Promise<ProviderLaunchSpec> {
+    const info = await this.detectCli(input.customExecutablePath);
+    if (!info.installed || !info.executablePath) {
+      throw new Error(info.errorMessage ?? 'Antigravity CLI is not installed.');
+    }
+
+    const args: string[] = [];
+    if (input.resumeNativeConversationId) {
+      args.push('--conversation', input.resumeNativeConversationId);
+    }
+    if (input.initialPrompt) {
+      args.push('--prompt-interactive', input.initialPrompt);
+    }
+
+    return {
+      executable: info.executablePath,
+      args,
+      envOverrides: input.accountEnvOverrides,
+      cwd: input.workingDirectory,
+    };
+  }
+
+  async discoverConversations(scope: {
+    workingDirectory?: string;
+    account: AccountProfile | null;
+    envOverrides: Record<string, string>;
+    customPath?: string;
+  }): Promise<DiscoveredNativeConversation[]> {
+    const info = await this.detectCli(scope.customPath);
+    if (!info.installed || !info.executablePath) {
+      return [];
+    }
+
+    const probe = await runCliProbe(
+      info.executablePath,
+      ['conversations', 'list', '--limit', '30'],
+      {
+        cwd: scope.workingDirectory,
+        env: { ...process.env, ...scope.envOverrides } as Record<string, string>,
+      },
+    );
+
+    if (!probe.ok && !probe.stdout.trim()) {
+      return [];
+    }
+
+    return parseAgyConversationsOutput(probe.stdout);
+  }
+}

@@ -1,3 +1,5 @@
+import type { TerminalProviderCategory } from './agent';
+
 /**
  * Lifecycle state of an underlying pseudoterminal (node-pty) OS process.
  * Kept strictly separate from agent execution state and task completion state.
@@ -7,6 +9,22 @@ export type TerminalProcessStatus =
   | 'running'
   | 'exited'
   | 'errored';
+
+export type TerminalLayoutMode =
+  | 'single'
+  | 'two-column'
+  | 'three-column'
+  | 'four-grid'
+  | 'flexible';
+
+export interface TerminalLayoutState {
+  layoutMode: TerminalLayoutMode;
+  previousLayoutMode: TerminalLayoutMode;
+  panelOrder: string[];
+  minimizedIds: string[];
+  maximizedId: string | null;
+  panelWeights: Record<string, number>;
+}
 
 export interface TerminalSession {
   id: string;
@@ -20,6 +38,9 @@ export interface TerminalSession {
   exitCode: number | null;
   exitSignal: number | null;
   projectId: string | null;
+  providerId: TerminalProviderCategory;
+  accountProfileId: string | null;
+  conversationId: string | null;
   createdAt: string;
   lastActiveAt: string;
 }
@@ -28,9 +49,14 @@ export interface CreateTerminalRequest {
   title?: string;
   cwd?: string;
   shell?: string;
+  args?: string[];
+  envOverrides?: Record<string, string>;
   cols?: number;
   rows?: number;
   projectId?: string | null;
+  providerId?: TerminalProviderCategory;
+  accountProfileId?: string | null;
+  conversationId?: string | null;
 }
 
 export interface RenameTerminalRequest {

@@ -18,10 +18,13 @@ This guide documents the **AgentMultiplexer** local development environment and 
 | Gemini CLI / Claude Code / Codex | Not installed locally | Planned adapters (must be installed/researched before live testing) |
 
 ### Cross-Platform Windows & Linux Compatibility Notes
-Although the Phase 1 verification environment above is macOS `arm64`, **AgentMultiplexer** targets Windows and Linux alongside macOS:
-- **Shell selection**: `createDefaultPreferences()` (`src/main/services/persistence/preferencesService.ts`) already selects `powershell.exe` on `win32` and `process.env.SHELL || '/bin/zsh'` on POSIX.
-- **Phase 2 `node-pty`**: Must account for Windows ConPTY (`winpty` / `conpty`) alongside macOS `forkpty`/`spawn-helper` and Electron Forge Windows/macOS packaging (`MakerSquirrel`, `MakerZIP`).
-- **Path handling**: Always use `path.join` / `path.resolve` rather than POSIX `/` assumptions.
+Although the initial verification environment above is macOS `arm64`, **AgentMultiplexer** targets **macOS**, **Windows**, and **Linux** cleanly via the planned `src/main/platform/` compatibility layer (ADR-014):
+- **Shell support**:
+  - **macOS**: Zsh, Bash
+  - **Windows**: PowerShell (`powershell.exe` / `pwsh.exe`), Command Prompt (`cmd.exe`), and Git Bash (`bash.exe`) when installed
+  - **Linux**: Bash, Zsh, and user-configured shells
+- **Windows `node-pty` / ConPTY**: Requires Windows Build Tools + Desktop C++ toolchain for `node-pty` native compilation (`conpty.node` / `pty.node`) and `MakerSquirrel` packaging verified on native Windows CI runners.
+- **Path & Env Normalization**: Supports Windows drive letters (`C:\...`), spaces in paths, `PATHEXT` executable resolution, and case-insensitive Windows environment keys (`Path` vs `PATH`). Never assume `/Users/` or `/opt/homebrew/` exists.
 
 ---
 

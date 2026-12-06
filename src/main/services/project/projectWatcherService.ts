@@ -2,7 +2,7 @@ import fs, { type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import type { WorkspaceChangedEvent } from '@shared/types';
 import { AppLogger } from '../logging/logger';
-import { toPosixRelative } from './projectFileService';
+import { toPosixRelative } from '../../platform/pathHelper';
 
 const IGNORED_WATCH_SEGMENTS = [
   'node_modules/',

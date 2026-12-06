@@ -7,22 +7,25 @@ interface AppState {
   activeSection: NavSection;
   appInfo: AppInfo | null;
   preferences: AppPreferences | null;
+  isSidebarCollapsed: boolean;
   isLoading: boolean;
   isSavingSettings: boolean;
   error: string | null;
   settingsSavedMessage: string | null;
 
   setActiveSection: (section: NavSection) => void;
+  toggleSidebarCollapsed: () => Promise<void>;
   clearError: () => void;
   initialize: () => Promise<void>;
   updatePreferences: (patch: AppPreferencesPatch) => Promise<boolean>;
   browseDirectory: (defaultPath?: string) => Promise<string | null>;
 }
 
-export const useAppStore = create<AppState>((set) => ({
+export const useAppStore = create<AppState>((set, get) => ({
   activeSection: 'overview',
   appInfo: null,
   preferences: null,
+  isSidebarCollapsed: false,
   isLoading: false,
   isSavingSettings: false,
   error: null,
@@ -30,6 +33,22 @@ export const useAppStore = create<AppState>((set) => ({
 
   setActiveSection: (section) =>
     set({ activeSection: section, settingsSavedMessage: null }),
+
+  toggleSidebarCollapsed: async () => {
+    const next = !get().isSidebarCollapsed;
+    set((state) => ({
+      isSidebarCollapsed: next,
+      preferences: state.preferences
+        ? { ...state.preferences, sidebarCollapsed: next }
+        : state.preferences,
+    }));
+    try {
+      const updated = await desktopClient.updateSettings({ sidebarCollapsed: next });
+      set({ preferences: updated, isSidebarCollapsed: Boolean(updated.sidebarCollapsed) });
+    } catch {
+      // Keep local responsive toggle even if persistence fails in an isolated view.
+    }
+  },
 
   clearError: () => set({ error: null }),
 
@@ -40,7 +59,12 @@ export const useAppStore = create<AppState>((set) => ({
         desktopClient.getAppInfo(),
         desktopClient.getSettings(),
       ]);
-      set({ appInfo, preferences, isLoading: false });
+      set({
+        appInfo,
+        preferences,
+        isSidebarCollapsed: Boolean(preferences.sidebarCollapsed),
+        isLoading: false,
+      });
     } catch (error) {
       set({
         isLoading: false,

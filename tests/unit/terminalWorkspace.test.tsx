@@ -13,6 +13,7 @@ import type {
 } from '@shared/types';
 import { App } from '@renderer/App';
 import { useAppStore } from '@renderer/stores/useAppStore';
+import { useAgentStore } from '@renderer/stores/useAgentStore';
 import { useProjectStore } from '@renderer/stores/useProjectStore';
 import { useTerminalStore } from '@renderer/stores/useTerminalStore';
 
@@ -148,9 +149,26 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
     useTerminalStore.setState({
       sessions: [],
       activeTerminalId: null,
+      providerFilter: 'all',
+      layoutMode: 'two-column',
+      previousLayoutMode: 'two-column',
+      panelOrder: [],
+      minimizedIds: [],
+      maximizedId: null,
+      panelWeights: {},
       isCreating: false,
       error: null,
       clearNonceById: {},
+    });
+
+    useAgentStore.setState({
+      providers: [],
+      shells: [],
+      accounts: [],
+      conversations: [],
+      discoveredByProvider: {},
+      isLoading: false,
+      error: null,
     });
 
     useProjectStore.setState({
@@ -180,6 +198,7 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
       app: {
         getInfo: vi.fn(async () => ({ ok: true as const, data: mockAppInfo })),
         selectDirectory: vi.fn(async () => ({ ok: true as const, data: null })),
+        detectShells: vi.fn(async () => ({ ok: true as const, data: [] })),
       },
       settings: {
         get: vi.fn(async () => ({ ok: true as const, data: basePreferences })),
@@ -200,6 +219,9 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
             exitCode: null,
             exitSignal: null,
             projectId: null,
+            providerId: req.providerId ?? 'shell',
+            accountProfileId: req.accountProfileId ?? null,
+            conversationId: req.conversationId ?? null,
             createdAt: new Date().toISOString(),
             lastActiveAt: new Date().toISOString(),
           };
@@ -248,6 +270,23 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
         watchProject: vi.fn(async () => ({ ok: true as const, data: undefined })),
         onChanged: () => () => {},
       },
+      providers: {
+        detectAll: vi.fn(async () => ({ ok: true as const, data: [] })),
+        launchTerminal: vi.fn(),
+      },
+      accounts: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        add: vi.fn(),
+        update: vi.fn(),
+        remove: vi.fn(),
+        checkStatus: vi.fn(),
+        launchLogin: vi.fn(),
+      },
+      conversations: {
+        list: vi.fn(async () => ({ ok: true as const, data: [] })),
+        discover: vi.fn(async () => ({ ok: true as const, data: [] })),
+        resume: vi.fn(),
+      },
     };
 
     window.agentMultiplexer = bridge;
@@ -285,7 +324,7 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
     expect(mockTermInstances.get(2)?.writes).toContain('hello-term-2');
 
     // Rename Terminal 1
-    fireEvent.click(screen.getByRole('button', { name: /Rename/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Terminal 1' }));
     const renameInput = screen.getByLabelText('Rename terminal title');
     fireEvent.change(renameInput, { target: { value: 'Agent Shell' } });
     fireEvent.click(screen.getByLabelText('Confirm rename'));
@@ -298,7 +337,7 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
     });
 
     // Clear active terminal
-    fireEvent.click(screen.getByRole('button', { name: /Clear/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Agent Shell' }));
     expect(mockTermInstances.get(1)?.cleared).toBe(1);
 
     // Close Terminal 2 without disposing Terminal 1, 3, or 4

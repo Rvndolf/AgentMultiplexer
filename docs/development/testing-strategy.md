@@ -37,3 +37,19 @@ To verify the Central Orchestrator without flaky LLM dependencies in unit/CI run
 
 ### 2.2 Live Controlled Integration Tests (Opt-In Local Verification)
 - Run controlled `agy` (`1.5.25`) and `opencode` (`v2.4.3`) smoke checks against temporary directories to verify installation detection, process stop (`SIGTERM`), and output streaming.
+
+---
+
+## 3. Cross-Platform Test Matrix (macOS, Windows, Linux)
+
+Every major subsystem must be verified on its intended target OS using native GitHub Actions runners (`macos-latest`, `windows-latest`, `ubuntu-latest`)—never claiming Windows or Linux compatibility solely because macOS builds succeed:
+
+| Subsystem / Verification | macOS (`arm64` / `x64`) | Windows (`x64` / `arm64`) | Linux (`x64`) |
+| --- | --- | --- | --- |
+| App Startup & IPC Isolation | Electron smoke + E2E | Electron smoke + E2E (`electron.cmd`) | Electron smoke + E2E (`xvfb-run`) |
+| Terminal Creation, Multi-PTY, Resize, Minimize/Restore, Kill | Zsh & Bash (`forkpty`) | PowerShell, `cmd.exe`, Git Bash (`ConPTY`) + Unicode/ANSI | Bash & Zsh (`forkpty`) |
+| Project File Browsing & Path Confinement | `/Users/...`, symlinks, spaces | Drive letters (`C:\...`), case-insensitivity, spaces, symlinks | POSIX paths, non-recursive watcher fallback |
+| Git Integration & Worktrees | Apple Git / Homebrew Git | Git for Windows (no `/dev/null` dependency) | System Git |
+| Provider Detection, Accounts & Native Resume | `agy`, `opencode`, `gemini` | `.exe`/`.cmd` via `where` + `PATHEXT` | `PATH` + `~/.local/bin` |
+| Context Handoffs & Orchestration | OS-agnostic unit/workflow tests | OS-agnostic unit/workflow tests | OS-agnostic unit/workflow tests |
+| Packaging & Native `node-pty` Unpack | `.dmg` / `.zip` | `MakerSquirrel` / `.zip` | `MakerDeb` / `MakerRpm` |

@@ -28,6 +28,7 @@ export interface AppPreferences {
   terminal: TerminalPreferences;
   antigravityCliPath: string;
   playwrightMcp: PlaywrightMcpConfig;
+  sidebarCollapsed?: boolean;
   updatedAt: string;
 }
 
@@ -36,6 +37,7 @@ export type AppPreferencesPatch = Partial<{
   terminal: Partial<TerminalPreferences>;
   antigravityCliPath: string;
   playwrightMcp: Partial<PlaywrightMcpConfig>;
+  sidebarCollapsed: boolean;
 }>;
 
 /**

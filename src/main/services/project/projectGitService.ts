@@ -399,7 +399,7 @@ export class ProjectGitService {
 
     let res = await runGit(confined.realRoot, args);
 
-    // If diff is empty and unstaged, check whether file is untracked and diff against /dev/null.
+    // If diff is empty and unstaged, check whether file is untracked and synthesize added lines cross-platform.
     if (res.exitCode === 0 && !res.stdout.trim() && !staged) {
       const fileStat = await fs.stat(confined.realTarget).catch(() => null);
       if (fileStat && fileStat.isFile()) {
@@ -426,15 +426,28 @@ export class ProjectGitService {
             reason: 'Binary file diff cannot be displayed.',
           };
         }
-        res = await runGit(confined.realRoot, [
-          'diff',
-          '--no-color',
-          '--no-index',
-          '--unified=3',
-          '--',
-          '/dev/null',
-          normRel,
-        ]);
+        const text = buf.toString('utf8');
+        const contentLines = text.split(/\r?\n/);
+        if (contentLines.length > 0 && contentLines[contentLines.length - 1] === '') {
+          contentLines.pop();
+        }
+        const lines: GitDiffLine[] = contentLines.map((line, index) => ({
+          type: 'add',
+          content: line,
+          oldLineNumber: null,
+          newLineNumber: index + 1,
+        }));
+        const header = `@@ -0,0 +1,${lines.length} @@`;
+        const rawSynthetic = [header, ...lines.map((l) => `+${l.content}`)].join('\n');
+        return {
+          projectId,
+          relativePath: normRel,
+          staged,
+          status: lines.length === 0 ? 'empty' : 'ok',
+          hunks: lines.length === 0 ? [] : [{ header, lines }],
+          rawDiff: rawSynthetic,
+          ...(lines.length === 0 ? { reason: 'Untracked file is empty.' } : {}),
+        };
       }
     }
 

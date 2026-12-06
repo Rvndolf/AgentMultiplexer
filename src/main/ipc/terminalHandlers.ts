@@ -12,9 +12,14 @@ export const createTerminalSchema = z
     title: z.string().trim().min(1).max(80).optional(),
     cwd: z.string().trim().min(1).max(1024).optional(),
     shell: z.string().trim().min(1).max(256).optional(),
+    args: z.array(z.string().max(1024)).max(32).optional(),
+    envOverrides: z.record(z.string(), z.string()).optional(),
     cols: z.number().int().min(10).max(500).optional(),
     rows: z.number().int().min(4).max(200).optional(),
     projectId: z.string().trim().min(1).max(128).nullable().optional(),
+    providerId: z.string().trim().min(1).max(64).optional(),
+    accountProfileId: z.string().trim().min(1).max(128).nullable().optional(),
+    conversationId: z.string().trim().min(1).max(128).nullable().optional(),
   })
   .strict();
 

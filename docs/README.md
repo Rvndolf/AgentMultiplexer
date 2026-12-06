@@ -2,7 +2,7 @@
 
 **AgentMultiplexer** is a local-first desktop application built with **Electron**, **React**, **TypeScript**, and **Tailwind CSS** to orchestrate multiple independent AI coding agents, terminal sessions, account profiles, repositories, and collaborative multi-agent workflows from one unified interface—centered on a natural-language **Orchestrator Chat**.
 
-> **Current Project State**: **Phase 1** and **Phase 2** are `APPROVED`, and **Phase 3A (Project Workspace & File Explorer)** is implemented in **READY FOR REVIEW** status. **Phase 3B** and **Phases 4–8** are **NOT STARTED**.
+> **Current Project State**: **Phase 1**, **Phase 2**, and **Phase 3A** are `APPROVED`, and **Phase 3B (Platform Layer, Provider Categorization, Accounts, Multi-Terminal View, Adapters & Native Conversations)** is implemented in **READY FOR REVIEW** status. **Phases 4–8** are **NOT STARTED**.
 
 ---
 
@@ -13,8 +13,8 @@
 - [Application Architecture](architecture/application-architecture.md) — Exact Phase 1 implemented module map, file paths, key classes/functions, and Phase 1->2 minimal branding migration note.
 - [IPC Communication](architecture/ipc-communication.md) — Request/response channels, Zod validation pipeline, `IpcResult<T>` envelope, and preload `contextBridge` contract.
 - [Security Model](architecture/security-model.md) — Renderer sandboxing, CSP, navigation guards, log redaction, Electron Fuses, account/credential isolation, and orchestrator approval controls.
-- [Agent Adapter, Account, and Conversation Architecture](architecture/agent-adapter-and-accounts.md) — Provider-independent `AgentAdapter` proposal, capability model, account profile isolation, native conversation discovery & resumption (including Antigravity cross-account research, Gemini CLI, and OpenCode).
-- [Central Orchestrator Chat & Workflow Architecture](architecture/orchestrator-architecture.md) — Orchestrator Chat UX, workflow/task state transitions, deterministic planning & assignment, scoped instructions & artifact handoffs, skill/template compatibility, and 4-surface UI navigation proposal.
+- [Provider Adapters, Accounts, and Native Conversations](architecture/agent-adapter-and-accounts.md) — `ProviderAdapter` contract, 7-identity data models, account isolation, native conversation discovery/resumption (including Antigravity cross-account `/resume`), and provider capability matrix (`Antigravity`, `OpenCode`, `Gemini CLI`).
+- [Central Orchestration, Roles, Context Manager, and Handoffs](architecture/orchestrator-architecture.md) — Orchestrator Chat, provider-independent `AgentRole`s, versioned Centralized Context Manager, structured `ContextHandoffPackage`, and sequential/parallel delegation.
 
 ### 2. Development & Governance (`docs/development/`)
 - [Development Setup](development/development-setup.md) — Toolchain verification (`agy 1.5.25`, `opencode v2.4.3`, Node `v25.2.0`), Windows/macOS cross-platform notes, scripts, and build layout.
@@ -26,18 +26,19 @@
 ### 3. Phase Specifications (`docs/phases/`)
 - [Phase 1: Desktop Foundation](phases/phase-1-desktop-foundation.md) *(Implemented — Audit Complete)*
 - [Phase 2: Terminal Multiplexer](phases/phase-2-terminal-multiplexer.md) *(Implemented — Approved)*
-- [Phase 3A: Project Workspace & File Explorer](phases/phase-3a-project-workspace.md) *(Implemented — Ready for Review)*
-- [Phase 3B: Generic Agent Integration, Account Management, and Adapter Architecture](phases/phase-3-agent-integration.md) *(Next)*
-- [Phase 4: Central Orchestrator Chat, Task Orchestration, and Agent Collaboration](phases/phase-4-task-orchestration.md)
-- [Phase 5: Project Management and Workspace Isolation](phases/phase-5-project-management.md)
-- [Phase 6: Tool and MCP Integration](phases/phase-6-playwright-mcp.md)
-- [Phase 7: Reliability, Security, and Observability](phases/phase-7-reliability-security.md)
-- [Phase 8: Packaging and Release](phases/phase-8-packaging-release.md)
+- [Phase 3A: Project Workspace & File Explorer](phases/phase-3a-project-workspace.md) *(Approved)*
+- [Phase 3B: Provider Categorization, Accounts, Multi-Terminal View, Adapters & Conversations](phases/phase-3-agent-integration.md) *(Implemented — Ready for Review)*
+- [Phase 4: Central Orchestration, Roles, Context Manager, Handoffs & Delegation](phases/phase-4-task-orchestration.md)
+- [Phase 5: Workspace Isolation and Git Worktrees](phases/phase-5-project-management.md)
+- [Phase 6: MCP and Tool Integration](phases/phase-6-playwright-mcp.md)
+- [Phase 7: Reliability, Recovery, and Security](phases/phase-7-reliability-security.md)
+- [Phase 8: Packaging, Release, and Public Presentation](phases/phase-8-packaging-release.md)
 
 ### 4. Testing & Audits (`docs/testing/`)
 - [Phase 1 Test Report](testing/phase-1-test-report.md) — Executed TypeScript, Vitest unit, Electron boot smoke, and packaging results.
 - [Phase 2 Test Report](testing/phase-2-test-report.md) — Phase 2 PTY and multiplexer test results.
 - [Phase 3A Test Report](testing/phase-3a-test-report.md) — Phase 3A workspace, explorer, Git diff, and watcher test results.
+- [Phase 3B Test Report](testing/phase-3b-test-report.md) — Phase 3B platform layer, provider adapters, accounts/conversations, and multi-terminal UI test results.
 - [Manual Test Checklist](testing/manual-test-checklist.md) — Interactive desktop QA checklist.
 
 ### 5. Architectural Decisions (`docs/decisions/`)

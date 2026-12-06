@@ -1,20 +1,16 @@
-/**
- * Supported and planned coding agent provider identifiers.
- */
-export type AgentProviderId =
-  | 'antigravity-cli'
-  | 'gemini-api'
-  | 'openai-api'
-  | 'custom-cli';
+export type CoreProviderId = 'antigravity' | 'gemini-cli' | 'opencode';
 
 /**
- * Transport mechanism used by a provider implementation.
+ * Extensible provider identifier. Core providers are first-class; additional
+ * CLI providers (e.g., claude-code, codex) register through ProviderAdapter
+ * without changing terminal or orchestration architecture.
  */
+export type ProviderId = CoreProviderId | (string & {});
+
+export type TerminalProviderCategory = 'shell' | ProviderId;
+
 export type AgentTransportMode = 'acp-stdio' | 'cli-stream-json' | 'cli-pty' | 'http-api';
 
-/**
- * Execution state of the agent runtime itself (distinct from OS PTY status and task status).
- */
 export type AgentExecutionState =
   | 'idle'
   | 'initializing'
@@ -25,28 +21,48 @@ export type AgentExecutionState =
   | 'failed'
   | 'stopped';
 
-export interface AgentCapabilities {
-  supportsAcp: boolean;
-  supportsStreamJson: boolean;
+export interface ProviderCapabilities {
   supportsInteractivePty: boolean;
-  supportsResume: boolean;
-  supportsWorktrees: boolean;
-  supportsMcp: boolean;
+  supportsHeadlessJson: boolean;
+  supportsAcp: boolean;
+  supportsAccountProfiles: boolean;
+  supportsAuthLoginCommand: boolean;
+  supportsConversationDiscovery: boolean;
+  supportsNativeResume: boolean;
+  supportsCrossAccountResume:
+    | 'documented'
+    | 'experimentally-observed'
+    | 'unsupported'
+    | 'unknown';
+  supportsMcpConfig: boolean;
+  supportsModelSelection: boolean;
+  supportsAvailabilityReporting: boolean;
 }
 
-export interface AgentProviderStatus {
-  providerId: AgentProviderId;
+export interface ProviderInfo {
+  providerId: ProviderId;
   displayName: string;
   installed: boolean;
   version: string | null;
   executablePath: string | null;
-  capabilities: AgentCapabilities;
+  capabilities: ProviderCapabilities;
   checkedAt: string;
   errorMessage?: string;
 }
 
+export interface LaunchProviderTerminalRequest {
+  providerId: ProviderId;
+  accountProfileId?: string | null;
+  projectId?: string | null;
+  workingDirectory?: string;
+  title?: string;
+  initialPrompt?: string;
+  resumeNativeConversationId?: string;
+}
+
 export interface AgentLaunchConfig {
-  providerId: AgentProviderId;
+  providerId: ProviderId;
+  accountProfileId?: string | null;
   projectId: string | null;
   workingDirectory: string;
   transport: AgentTransportMode;
@@ -62,7 +78,8 @@ export interface AgentLaunchConfig {
 
 export interface AgentSession {
   id: string;
-  providerId: AgentProviderId;
+  providerId: ProviderId;
+  accountProfileId: string | null;
   transport: AgentTransportMode;
   workingDirectory: string;
   projectId: string | null;
