@@ -2,7 +2,7 @@
 
 **AgentMultiplexer** is a local-first desktop application built with **Electron**, **React**, **TypeScript**, and **Tailwind CSS** to orchestrate multiple independent AI coding agents, terminal sessions, account profiles, repositories, and collaborative multi-agent workflows from one unified interface—centered on a natural-language **Orchestrator Chat**.
 
-> **Current Project State**: **Phase 1 (Desktop Foundation)** is `APPROVED` and **Phase 2 (Terminal Multiplexer)** is implemented in **READY FOR REVIEW** status. **Phases 3–8** are **NOT STARTED**.
+> **Current Project State**: **Phase 1** and **Phase 2** are `APPROVED`, and **Phase 3A (Project Workspace & File Explorer)** is implemented in **READY FOR REVIEW** status. **Phase 3B** and **Phases 4–8** are **NOT STARTED**.
 
 ---
 
@@ -25,8 +25,9 @@
 
 ### 3. Phase Specifications (`docs/phases/`)
 - [Phase 1: Desktop Foundation](phases/phase-1-desktop-foundation.md) *(Implemented — Audit Complete)*
-- [Phase 2: Terminal Multiplexer](phases/phase-2-terminal-multiplexer.md) *(Next — Includes Core Concepts Study Guide & Readiness Prerequisites)*
-- [Phase 3: Generic Agent Integration, Account Management, and Adapter Architecture](phases/phase-3-agent-integration.md)
+- [Phase 2: Terminal Multiplexer](phases/phase-2-terminal-multiplexer.md) *(Implemented — Approved)*
+- [Phase 3A: Project Workspace & File Explorer](phases/phase-3a-project-workspace.md) *(Implemented — Ready for Review)*
+- [Phase 3B: Generic Agent Integration, Account Management, and Adapter Architecture](phases/phase-3-agent-integration.md) *(Next)*
 - [Phase 4: Central Orchestrator Chat, Task Orchestration, and Agent Collaboration](phases/phase-4-task-orchestration.md)
 - [Phase 5: Project Management and Workspace Isolation](phases/phase-5-project-management.md)
 - [Phase 6: Tool and MCP Integration](phases/phase-6-playwright-mcp.md)
@@ -35,6 +36,8 @@
 
 ### 4. Testing & Audits (`docs/testing/`)
 - [Phase 1 Test Report](testing/phase-1-test-report.md) — Executed TypeScript, Vitest unit, Electron boot smoke, and packaging results.
+- [Phase 2 Test Report](testing/phase-2-test-report.md) — Phase 2 PTY and multiplexer test results.
+- [Phase 3A Test Report](testing/phase-3a-test-report.md) — Phase 3A workspace, explorer, Git diff, and watcher test results.
 - [Manual Test Checklist](testing/manual-test-checklist.md) — Interactive desktop QA checklist.
 
 ### 5. Architectural Decisions (`docs/decisions/`)

@@ -8,12 +8,14 @@ import {
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
-import type { AppPreferences, TerminalSession } from '@shared/types';
+import type { AppPreferences, ProjectMetadata, TerminalSession } from '@shared/types';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { TerminalViewport } from './TerminalViewport';
 
 interface TerminalWorkspaceProps {
   preferences: AppPreferences | null;
+  activeProject: ProjectMetadata | null;
+  projects: ProjectMetadata[];
   onBrowseDirectory: (defaultPath?: string) => Promise<string | null>;
 }
 
@@ -40,6 +42,8 @@ function statusDotClass(status: TerminalSession['status']): string {
 
 export function TerminalWorkspace({
   preferences,
+  activeProject,
+  projects,
   onBrowseDirectory,
 }: TerminalWorkspaceProps) {
   const {
@@ -56,32 +60,36 @@ export function TerminalWorkspace({
     closeTerminal,
   } = useTerminalStore();
 
-  const [selectedCwd, setSelectedCwd] = useState<string>(
-    preferences?.defaultWorkingDirectory ?? '',
-  );
+  const [customCwdOverride, setCustomCwdOverride] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>('');
 
+  // Reset custom override only when user explicitly clears it; switching activeProject
+  // affects *new* terminals by default without altering existing terminals' cwd/projectId.
+  const targetCwd =
+    customCwdOverride ??
+    activeProject?.rootPath ??
+    preferences?.defaultWorkingDirectory ??
+    '';
+
   useEffect(() => {
-    if (!selectedCwd && preferences?.defaultWorkingDirectory) {
-      setSelectedCwd(preferences.defaultWorkingDirectory);
-    }
-  }, [preferences?.defaultWorkingDirectory, selectedCwd]);
+    setCustomCwdOverride(null);
+  }, [activeProject?.id]);
 
   const activeSession = sessions.find((item) => item.id === activeTerminalId) ?? null;
 
   const handleBrowseCwd = async () => {
-    const picked = await onBrowseDirectory(
-      selectedCwd || preferences?.defaultWorkingDirectory,
-    );
+    const picked = await onBrowseDirectory(targetCwd);
     if (picked) {
-      setSelectedCwd(picked);
+      setCustomCwdOverride(picked);
     }
   };
 
   const handleCreate = async () => {
+    const useActiveProject = !customCwdOverride && activeProject !== null;
     await createTerminal({
-      ...(selectedCwd ? { cwd: selectedCwd } : {}),
+      ...(targetCwd ? { cwd: targetCwd } : {}),
+      projectId: useActiveProject ? activeProject.id : null,
     });
   };
 
@@ -102,6 +110,8 @@ export function TerminalWorkspace({
     setEditingId(null);
   };
 
+  const projectNameById = new Map(projects.map((p) => [p.id, p.name]));
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-white/[0.07] bg-[#0e1116]">
       {/* Control bar */}
@@ -110,12 +120,12 @@ export function TerminalWorkspace({
           <button
             type="button"
             onClick={() => void handleBrowseCwd()}
-            title="Select working directory for new terminal"
+            title="Select working directory for next terminal"
             className="inline-flex max-w-[300px] items-center gap-1.5 rounded border border-white/[0.08] bg-[#0b0d10] px-2.5 py-1 text-xs text-zinc-300 hover:border-white/[0.15] hover:text-zinc-100"
           >
             <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
             <span className="truncate font-mono text-[11px]">
-              {selectedCwd || preferences?.defaultWorkingDirectory || 'Default workspace'}
+              {targetCwd || 'Default workspace'}
             </span>
           </button>
 
@@ -133,7 +143,7 @@ export function TerminalWorkspace({
         {activeSession && (
           <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
             <span className="hidden font-mono text-zinc-500 md:inline">
-              {activeSession.shell}
+              {activeSession.cwd}
               {activeSession.pid ? ` · pid ${activeSession.pid}` : ''}
               {` · ${activeSession.cols}x${activeSession.rows}`}
             </span>
@@ -185,6 +195,9 @@ export function TerminalWorkspace({
           {sessions.map((session) => {
             const isActive = session.id === activeTerminalId;
             const isEditing = editingId === session.id;
+            const projectBadge = session.projectId
+              ? projectNameById.get(session.projectId)
+              : undefined;
 
             return (
               <div
@@ -229,9 +242,15 @@ export function TerminalWorkspace({
                     aria-selected={isActive}
                     onClick={() => selectTerminal(session.id)}
                     onDoubleClick={() => beginRename(session)}
-                    className="max-w-[160px] truncate text-left"
+                    title={session.cwd}
+                    className="flex max-w-[200px] items-center gap-1.5 truncate text-left"
                   >
-                    {session.title}
+                    <span className="truncate">{session.title}</span>
+                    {projectBadge && (
+                      <span className="rounded bg-white/[0.06] px-1 py-0.5 text-[10px] text-zinc-400">
+                        {projectBadge}
+                      </span>
+                    )}
                   </button>
                 )}
 

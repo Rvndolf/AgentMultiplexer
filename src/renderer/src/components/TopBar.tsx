@@ -5,13 +5,17 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
     title: 'Overview',
     subtitle: 'Workspace status, active sessions, and recent execution telemetry',
   },
+  workspace: {
+    title: 'Workspace',
+    subtitle: 'Project explorer, read-only code & diff viewer, and integrated terminals',
+  },
   terminals: {
     title: 'Terminals',
     subtitle: 'Persistent local pseudoterminal multiplexer (node-pty + xterm.js)',
   },
   agents: {
     title: 'Agents',
-    subtitle: 'Provider-independent agent adapters and account profiles (Phase 3)',
+    subtitle: 'Provider-independent agent adapters and account profiles (Phase 3B)',
   },
   tasks: {
     title: 'Tasks',
@@ -19,7 +23,7 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   },
   projects: {
     title: 'Projects',
-    subtitle: 'Local repositories, Git status, and worktrees (Phase 5)',
+    subtitle: 'Registered local project directories and Git status (worktrees in Phase 5)',
   },
   settings: {
     title: 'Settings',
@@ -30,9 +34,14 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
 interface TopBarProps {
   activeSection: NavSection;
   activeTerminalCount: number;
+  activeProjectName?: string | null;
 }
 
-export function TopBar({ activeSection, activeTerminalCount }: TopBarProps) {
+export function TopBar({
+  activeSection,
+  activeTerminalCount,
+  activeProjectName,
+}: TopBarProps) {
   const meta = SECTION_META[activeSection];
 
   return (
@@ -42,6 +51,11 @@ export function TopBar({ activeSection, activeTerminalCount }: TopBarProps) {
         <span className="hidden text-xs text-zinc-500 sm:inline">{meta.subtitle}</span>
       </div>
       <div className="app-no-drag flex items-center gap-2 text-[11px] text-zinc-400">
+        {activeProjectName && (
+          <span className="hidden rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-300 md:inline">
+            {activeProjectName}
+          </span>
+        )}
         <span className="rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
           {activeTerminalCount} active PTY{activeTerminalCount === 1 ? '' : 's'}
         </span>

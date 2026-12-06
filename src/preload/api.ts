@@ -1,12 +1,22 @@
 import { ipcRenderer, type IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type {
+  AddProjectInput,
   AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
   CreateTerminalRequest,
+  GitDiffRequest,
+  GitDiffResult,
+  GitWorkingTreeStatus,
   IpcResult,
+  ListDirectoryRequest,
+  ListDirectoryResult,
+  ProjectMetadata,
+  ProjectRegistryState,
+  ReadFileRequest,
+  ReadFileResult,
   RenameTerminalRequest,
   ResizeTerminalRequest,
   TerminalDataEvent,
@@ -14,6 +24,8 @@ import type {
   TerminalSession,
   TerminalStatusEvent,
   UnsubscribeFn,
+  WorkspaceChangedEvent,
+  WorkspaceGitStatusResult,
   WriteTerminalRequest,
 } from '@shared/types';
 
@@ -75,6 +87,43 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
       },
       onStatus(listener: (event: TerminalStatusEvent) => void): UnsubscribeFn {
         return subscribe<TerminalStatusEvent>(IPC_CHANNELS.TERMINAL_STATUS, listener);
+      },
+    },
+    projects: {
+      list(): Promise<IpcResult<ProjectRegistryState>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROJECT_LIST);
+      },
+      add(input: AddProjectInput): Promise<IpcResult<ProjectMetadata>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROJECT_ADD, input);
+      },
+      remove(projectId: string): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROJECT_REMOVE, projectId);
+      },
+      setActive(projectId: string | null): Promise<IpcResult<ProjectRegistryState>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROJECT_SET_ACTIVE, projectId);
+      },
+      getGitStatus(projectId: string): Promise<IpcResult<GitWorkingTreeStatus>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.PROJECT_GIT_STATUS, projectId);
+      },
+    },
+    workspace: {
+      listDirectory(request: ListDirectoryRequest): Promise<IpcResult<ListDirectoryResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_LIST_DIR, request);
+      },
+      readFile(request: ReadFileRequest): Promise<IpcResult<ReadFileResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_READ_FILE, request);
+      },
+      getGitChanges(projectId: string): Promise<IpcResult<WorkspaceGitStatusResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_GIT_CHANGES, projectId);
+      },
+      getGitDiff(request: GitDiffRequest): Promise<IpcResult<GitDiffResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_GIT_DIFF, request);
+      },
+      watchProject(projectId: string | null): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_WATCH_PROJECT, projectId);
+      },
+      onChanged(listener: (event: WorkspaceChangedEvent) => void): UnsubscribeFn {
+        return subscribe<WorkspaceChangedEvent>(IPC_CHANNELS.WORKSPACE_CHANGED, listener);
       },
     },
   };

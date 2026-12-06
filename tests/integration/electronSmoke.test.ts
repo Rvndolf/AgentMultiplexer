@@ -69,7 +69,7 @@ describe('Electron Phase 1 Smoke Launch', () => {
       });
     });
 
-    expect(logs).toContain('Registered Phase 1 and Phase 2 IPC handlers');
+    expect(logs).toContain('Registered Phase 1, Phase 2, and Phase 3A IPC handlers');
     expect(logs).toContain('AgentMultiplexer main process initialized');
 
     const persistedRaw = await fs.readFile(path.join(userDataDir, 'preferences.json'), 'utf8');

@@ -3,6 +3,10 @@ import { IPC_CHANNELS } from '@shared/constants/ipc';
 import { registerIpcHandlers } from './ipc/registerHandlers';
 import { rootLogger } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
+import { ProjectFileService } from './services/project/projectFileService';
+import { ProjectGitService } from './services/project/projectGitService';
+import { ProjectWatcherService } from './services/project/projectWatcherService';
+import { ProjectWorkspaceService } from './services/project/projectWorkspaceService';
 import { TerminalManager } from './services/terminal/terminalManager';
 import { createMainWindow } from './windows/mainWindow';
 
@@ -10,6 +14,7 @@ const logger = rootLogger.child('main');
 
 let mainWindow: BrowserWindow | null = null;
 let terminalManager: TerminalManager | null = null;
+let projectWatcherService: ProjectWatcherService | null = null;
 
 function sendToMainWindow<TPayload>(channel: string, payload: TPayload): void {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
@@ -31,9 +36,40 @@ async function bootstrap(): Promise<void> {
     onStatus: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_STATUS, event),
   });
 
+  const projectFileService = new ProjectFileService();
+  const projectGitService = new ProjectGitService(projectFileService);
+  const projectWorkspaceService = ProjectWorkspaceService.createFromDirectory(
+    userDataPath,
+    projectGitService,
+  );
+  const projectState = await projectWorkspaceService.list();
+
+  projectWatcherService = new ProjectWatcherService((event) => {
+    if (event.changedPaths.some((item) => item.endsWith('.gitignore'))) {
+      void projectWorkspaceService
+        .getProjectOrThrow(event.projectId)
+        .then((project) => projectFileService.invalidateIgnoreCache(project.rootPath))
+        .catch(() => projectFileService.invalidateIgnoreCache());
+    }
+    sendToMainWindow(IPC_CHANNELS.WORKSPACE_CHANGED, event);
+  });
+
+  if (projectState.activeProjectId) {
+    const activeProject = projectState.projects.find(
+      (item) => item.id === projectState.activeProjectId,
+    );
+    if (activeProject) {
+      projectWatcherService.watchProject(activeProject.id, activeProject.rootPath);
+    }
+  }
+
   registerIpcHandlers({
     preferencesService,
     terminalManager,
+    projectWorkspaceService,
+    projectFileService,
+    projectGitService,
+    projectWatcherService,
     getMainWindow: () => mainWindow,
   });
 
@@ -64,6 +100,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  projectWatcherService?.stop();
   terminalManager?.disposeAll();
 });
 

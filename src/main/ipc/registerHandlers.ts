@@ -8,7 +8,12 @@ import {
   appPreferencesPatchSchema,
   PreferencesService,
 } from '../services/persistence/preferencesService';
+import type { ProjectFileService } from '../services/project/projectFileService';
+import type { ProjectGitService } from '../services/project/projectGitService';
+import type { ProjectWatcherService } from '../services/project/projectWatcherService';
+import type { ProjectWorkspaceService } from '../services/project/projectWorkspaceService';
 import type { TerminalManager } from '../services/terminal/terminalManager';
+import { registerProjectHandlers } from './projectHandlers';
 import { registerTerminalHandlers } from './terminalHandlers';
 import { ipcErr, ipcOk, runValidatedIpc, selectDirectorySchema } from './validation';
 
@@ -17,6 +22,10 @@ const logger = rootLogger.child('ipc');
 export interface IpcDependencies {
   preferencesService: PreferencesService;
   terminalManager: TerminalManager;
+  projectWorkspaceService: ProjectWorkspaceService;
+  projectFileService: ProjectFileService;
+  projectGitService: ProjectGitService;
+  projectWatcherService: ProjectWatcherService;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -93,6 +102,12 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
   });
 
   registerTerminalHandlers(deps.terminalManager);
+  registerProjectHandlers({
+    projectWorkspaceService: deps.projectWorkspaceService,
+    projectFileService: deps.projectFileService,
+    projectGitService: deps.projectGitService,
+    projectWatcherService: deps.projectWatcherService,
+  });
 
-  logger.info('Registered Phase 1 and Phase 2 IPC handlers');
+  logger.info('Registered Phase 1, Phase 2, and Phase 3A IPC handlers');
 }

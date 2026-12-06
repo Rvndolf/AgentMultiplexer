@@ -3,6 +3,7 @@
  */
 export const NAV_SECTIONS = [
   'overview',
+  'workspace',
   'terminals',
   'agents',
   'tasks',
@@ -34,7 +35,7 @@ export const IPC_CHANNELS = {
   TERMINAL_EXIT: 'terminal:exit',
   TERMINAL_STATUS: 'terminal:status',
 
-  // Agents (Phase 3)
+  // Agents (Phase 3B)
   AGENT_DETECT_PROVIDERS: 'agent:detect-providers',
   AGENT_LIST_SESSIONS: 'agent:list-sessions',
   AGENT_LAUNCH: 'agent:launch',
@@ -53,14 +54,21 @@ export const IPC_CHANNELS = {
   TASK_RESUBMIT_RECOVERY: 'task:resubmit-recovery',
   TASK_UPDATED: 'task:updated',
 
-  // Projects (Phase 5)
+  // Projects & Workspace (Phase 3A + Phase 5 worktrees)
   PROJECT_LIST: 'project:list',
   PROJECT_ADD: 'project:add',
   PROJECT_REMOVE: 'project:remove',
+  PROJECT_SET_ACTIVE: 'project:set-active',
   PROJECT_GIT_STATUS: 'project:git-status',
   PROJECT_CREATE_WORKTREE: 'project:create-worktree',
+  WORKSPACE_LIST_DIR: 'workspace:list-dir',
+  WORKSPACE_READ_FILE: 'workspace:read-file',
+  WORKSPACE_GIT_CHANGES: 'workspace:git-changes',
+  WORKSPACE_GIT_DIFF: 'workspace:git-diff',
+  WORKSPACE_WATCH_PROJECT: 'workspace:watch-project',
+  WORKSPACE_CHANGED: 'workspace:changed',
 
-  // Playwright MCP (Phase 6)
+  // MCP (Phase 6)
   MCP_CHECK_STATUS: 'mcp:check-status',
   MCP_UPDATE_CONFIG: 'mcp:update-config',
 } as const;

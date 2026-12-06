@@ -1,6 +1,6 @@
-# Phase 3 — Generic Agent Integration, Account Management, and Adapter Architecture
+# Phase 3B — Generic Agent Integration, Account Management, and Adapter Architecture
 
-**Status**: `NOT STARTED`
+**Status**: `NOT STARTED` *(Depends on Phase 3A approval — see [Phase 3A: Project Workspace & File Explorer](phase-3a-project-workspace.md) for the implemented workspace foundation)*
 
 ---
 

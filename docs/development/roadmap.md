@@ -8,14 +8,15 @@
 
 ```mermaid
 flowchart TD
-    P1["Phase 1: Desktop Foundation (READY FOR REVIEW)"] --> P2["Phase 2: Terminal Multiplexer (PTY & Process Infrastructure)"]
-    P1 --> P3
-    P2 --> P3["Phase 3: Agent Adapters, Account Profiles & Conversation Discovery"]
+    P1["Phase 1: Desktop Foundation (APPROVED)"] --> P2["Phase 2: Terminal Multiplexer (APPROVED)"]
+    P2 --> P3A["Phase 3A: Project Workspace & Explorer (READY FOR REVIEW)"]
+    P1 --> P3A
+    P3A --> P3["Phase 3B: Agent Adapters, Account Profiles & Conversation Discovery"]
+    P2 --> P3
     P2 --> P4
     P3 --> P4["Phase 4: Central Orchestrator Chat, Workflows, Handoffs & Recovery"]
-    P1 --> P5
-    P2 --> P5["Phase 5: Project Management & Git Worktrees"]
-    P4 --> P5
+    P3A --> P5
+    P4 --> P5["Phase 5: Git Worktrees & Multi-Agent Isolation"]
     P3 --> P6
     P4 --> P6["Phase 6: Tool & MCP Integration"]
     P1 --> P7
@@ -31,7 +32,8 @@ flowchart TD
 | --- | --- | --- |
 | **Phase 1: Desktop Foundation** | Hardened Electron window, preload `contextBridge`, Zod IPC, atomic JSON persistence, redacted logging, dark-first React shell, Settings. | Phase 0 architecture |
 | **Phase 2: Terminal Multiplexer** | Reliable `node-pty` OS processes, `@xterm/xterm` tabs, bidirectional IPC streaming, resizing, exit/crash handling, `before-quit` cleanup. | Phase 1 |
-| **Phase 3: Generic Agent Integration, Accounts & Adapters** | Provider-independent `AgentAdapter`, capability matrix, `AccountProfile` isolation, native conversation discovery/resumption (`Antigravity`, `OpenCode`, `Gemini CLI`), ACP/SDK/CLI/PTY transports. | Phases 1, 2 |
+| **Phase 3A: Project Workspace & File Explorer** | Local project selection, lazy `.gitignore`-aware Explorer, read-only `highlight.js` Code Viewer, Git diff viewer, debounced `fs.watch`, terminal-project isolation. | Phases 1, 2 |
+| **Phase 3B: Generic Agent Integration, Accounts & Adapters** | Provider-independent `AgentAdapter`, capability matrix, `AccountProfile` isolation, native conversation discovery/resumption (`Antigravity`, `OpenCode`, `Gemini CLI`), ACP/SDK/CLI/PTY transports. | Phases 1, 2, 3A |
 | **Phase 4: Central Orchestrator Chat & Workflows** | Primary natural-language Orchestrator Chat, deterministic planner, editable plan preview/approval, scoped instructions, sequential/parallel execution, artifact handoffs, checkpoints, native-resume vs. handoff recovery, Workflow View. | Phases 1, 2, 3 |
 | **Phase 5: Project Management & Workspace Isolation** | Multi-repo registration, Git status, project-scoped agents/workflows, optional `git worktree` isolation for concurrent edits, workspace mismatch detection. | Phases 1, 2, 4 |
 | **Phase 6: Tool & MCP Integration** | MCP server registry, tool discovery, health checks, Playwright and other tool servers, explicit permission gating. | Phases 3, 4 |

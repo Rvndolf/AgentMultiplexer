@@ -18,6 +18,7 @@ This directory records key engineering decisions made for **AgentMultiplexer** s
 | ADR-008 | Separation of Account Profiles, Agent Instances, Processes, Terminals, and Conversations | Master Update | Proposed (Phase 3) |
 | ADR-009 | Central Chat as an Orchestration Interface Rather Than a Merged Provider Conversation | Master Update | Proposed (Phase 4) |
 | ADR-010 | Minimal Phase 1 Branding Migration (`AgentDock` -> `AgentMultiplexer`) Before Phase 2 | Phase 2 Prep | Accepted |
+| ADR-011 | Single-Mount Persistent Terminal Workspace Shared Across Workspace Drawer and Terminals View | Phase 3A | Accepted |
 
 ---
 
@@ -70,3 +71,8 @@ This directory records key engineering decisions made for **AgentMultiplexer** s
 - **Context**: Phase 1 code was originally scaffolded with `AgentDock` identifiers (`package.json`, `forge.config.ts`, `index.html`, `mainWindow.ts`, `Sidebar.tsx`, `src/preload/index.ts` `window.agentDock`, `src/shared/types/ipc.ts` `AgentDockApi`, `logger.ts` `'agentdock'`). The official product name is **AgentMultiplexer**.
 - **Decision**: Performed a scoped branding rename from `AgentDock` to `AgentMultiplexer` (`window.agentMultiplexer`, `AgentMultiplexerApi`, product metadata, window title, logger scope, and sidebar label) at the opening of Phase 2—preserving all Phase 1 security, IPC, and persistence behavior.
 - **Consequences**: Consistent product identity across code, packaging, and documentation with minimal diff and re-verified tests.
+
+## ADR-011: Single-Mount Persistent Terminal Workspace Across Views
+- **Context**: Phase 3A introduces a `Workspace` view with a collapsible bottom terminal drawer alongside the dedicated `Terminals` view. Mounting `<TerminalWorkspace />` twice would duplicate `xterm.js` instances and conflict with `outputListeners` per `terminalId`.
+- **Decision**: Render `<TerminalWorkspace />` once in `App.tsx` and toggle its container between `hidden`, bottom-drawer (`h-64`), and full-height (`flex-1`) states without altering its React tree position.
+- **Consequences**: Switching between `Workspace`, `Terminals`, `Overview`, and `Settings` preserves every `xterm.js` scrollback buffer and `node-pty` OS process with zero restarts.

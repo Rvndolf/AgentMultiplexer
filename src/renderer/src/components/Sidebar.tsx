@@ -1,5 +1,6 @@
 import {
   Bot,
+  FolderCode,
   FolderGit2,
   LayoutDashboard,
   ListTodo,
@@ -19,11 +20,12 @@ interface NavItem {
 
 export const NAV_ITEMS: readonly NavItem[] = [
   { id: 'overview', label: 'Overview', shortcut: '1', icon: LayoutDashboard },
-  { id: 'terminals', label: 'Terminals', shortcut: '2', icon: Terminal },
-  { id: 'agents', label: 'Agents', shortcut: '3', icon: Bot },
-  { id: 'tasks', label: 'Tasks', shortcut: '4', icon: ListTodo },
-  { id: 'projects', label: 'Projects', shortcut: '5', icon: FolderGit2 },
-  { id: 'settings', label: 'Settings', shortcut: '6', icon: Settings },
+  { id: 'workspace', label: 'Workspace', shortcut: '2', icon: FolderCode },
+  { id: 'terminals', label: 'Terminals', shortcut: '3', icon: Terminal },
+  { id: 'agents', label: 'Agents', shortcut: '4', icon: Bot },
+  { id: 'tasks', label: 'Tasks', shortcut: '5', icon: ListTodo },
+  { id: 'projects', label: 'Projects', shortcut: '6', icon: FolderGit2 },
+  { id: 'settings', label: 'Settings', shortcut: '7', icon: Settings },
 ];
 
 interface SidebarProps {

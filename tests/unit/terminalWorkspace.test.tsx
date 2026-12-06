@@ -13,6 +13,7 @@ import type {
 } from '@shared/types';
 import { App } from '@renderer/App';
 import { useAppStore } from '@renderer/stores/useAppStore';
+import { useProjectStore } from '@renderer/stores/useProjectStore';
 import { useTerminalStore } from '@renderer/stores/useTerminalStore';
 
 const mockTermInstances = new Map<
@@ -152,6 +153,21 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
       clearNonceById: {},
     });
 
+    useProjectStore.setState({
+      projects: [],
+      activeProjectId: null,
+      dirCacheByProject: {},
+      expandedDirsByProject: {},
+      gitByProject: {},
+      includeIgnored: false,
+      openTabs: [],
+      activeTabId: null,
+      sidebarTab: 'files',
+      isBottomTerminalOpen: true,
+      isLoading: false,
+      error: null,
+    });
+
     killSpy = vi.fn(async () => ({ ok: true as const, data: undefined }));
     renameSpy = vi.fn(async ({ terminalId, title }) => {
       const target = createdSessions.find((item) => item.id === terminalId)!;
@@ -213,6 +229,24 @@ describe('TerminalWorkspace Phase 2 Multiplexer UI', () => {
             statusListeners = statusListeners.filter((item) => item !== listener);
           };
         },
+      },
+      projects: {
+        list: vi.fn(async () => ({
+          ok: true as const,
+          data: { projects: [], activeProjectId: null },
+        })),
+        add: vi.fn(),
+        remove: vi.fn(),
+        setActive: vi.fn(),
+        getGitStatus: vi.fn(),
+      },
+      workspace: {
+        listDirectory: vi.fn(),
+        readFile: vi.fn(),
+        getGitChanges: vi.fn(),
+        getGitDiff: vi.fn(),
+        watchProject: vi.fn(async () => ({ ok: true as const, data: undefined })),
+        onChanged: () => () => {},
       },
     };
 

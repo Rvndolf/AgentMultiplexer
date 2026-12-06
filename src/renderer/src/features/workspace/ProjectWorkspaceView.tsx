@@ -1,0 +1,299 @@
+import {
+  FileCode2,
+  FolderOpen,
+  GitCompare,
+  PanelBottom,
+  Plus,
+  Terminal as TerminalIcon,
+  X,
+} from 'lucide-react';
+import { useProjectStore } from '../../stores/useProjectStore';
+import { CodeViewer } from './CodeViewer';
+import { DiffViewer } from './DiffViewer';
+import { FileTreePanel } from './FileTreePanel';
+import { GitChangesPanel } from './GitChangesPanel';
+
+interface ProjectWorkspaceViewProps {
+  onBrowseDirectory: (defaultPath?: string) => Promise<string | null>;
+  onLaunchProjectTerminal: (projectId: string, rootPath: string) => Promise<void>;
+}
+
+export function ProjectWorkspaceView({
+  onBrowseDirectory,
+  onLaunchProjectTerminal,
+}: ProjectWorkspaceViewProps) {
+  const {
+    projects,
+    activeProjectId,
+    dirCacheByProject,
+    expandedDirsByProject,
+    gitByProject,
+    includeIgnored,
+    openTabs,
+    activeTabId,
+    sidebarTab,
+    isBottomTerminalOpen,
+    error,
+    clearError,
+    setSidebarTab,
+    toggleBottomTerminal,
+    addProjectPath,
+    selectActiveProject,
+    toggleDirectory,
+    toggleIncludeIgnored,
+    refreshActiveWorkspace,
+    openFileTab,
+    openDiffTab,
+    selectTab,
+    closeTab,
+  } = useProjectStore();
+
+  const activeProject = projects.find((item) => item.id === activeProjectId) ?? null;
+  const activeTab = openTabs.find((tab) => tab.id === activeTabId) ?? null;
+  const dirCache = activeProject ? (dirCacheByProject[activeProject.id] ?? {}) : {};
+  const expandedDirs = activeProject ? (expandedDirsByProject[activeProject.id] ?? {}) : {};
+  const gitState = activeProject ? (gitByProject[activeProject.id] ?? null) : null;
+
+  const handleOpenProject = async () => {
+    const selected = await onBrowseDirectory(activeProject?.rootPath);
+    if (selected) {
+      await addProjectPath(selected);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-white/[0.07] bg-[#0e1116]">
+      {/* Project Selector Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#11141b] px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <FolderOpen className="h-4 w-4 shrink-0 text-sky-400" />
+
+          {projects.length > 0 ? (
+            <select
+              aria-label="Active project"
+              value={activeProjectId ?? ''}
+              onChange={(event) =>
+                void selectActiveProject(event.target.value || null)
+              }
+              className="max-w-[220px] rounded border border-white/[0.09] bg-[#0b0d10] px-2 py-1 text-xs font-medium text-zinc-100 focus:border-sky-500/50 focus:outline-none"
+            >
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="text-xs text-zinc-400">No project open</span>
+          )}
+
+          {activeProject && (
+            <span
+              className="hidden max-w-[340px] truncate font-mono text-[11px] text-zinc-500 lg:inline"
+              title={activeProject.rootPath}
+            >
+              {activeProject.rootPath}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleOpenProject()}
+            className="inline-flex items-center gap-1 rounded bg-sky-500 px-2.5 py-1 text-xs font-medium text-zinc-950 hover:bg-sky-400"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Open Project
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {activeProject && (
+            <button
+              type="button"
+              onClick={() =>
+                void onLaunchProjectTerminal(activeProject.id, activeProject.rootPath)
+              }
+              className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-xs text-zinc-300 hover:bg-white/[0.08]"
+            >
+              <TerminalIcon className="h-3 w-3 text-sky-400" />
+              New Project Terminal
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleBottomTerminal}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
+              isBottomTerminalOpen
+                ? 'border-sky-500/40 bg-sky-500/15 text-sky-200'
+                : 'border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.08]'
+            }`}
+          >
+            <PanelBottom className="h-3.5 w-3.5" />
+            {isBottomTerminalOpen ? 'Hide Terminal' : 'Show Terminal'}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={clearError}
+            className="rounded px-2 py-0.5 text-[11px] hover:bg-rose-500/20"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {!activeProject ? (
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04]">
+            <FolderOpen className="h-5 w-5 text-sky-400" />
+          </div>
+          <h2 className="mt-3 text-sm font-medium text-zinc-200">Open a Local Project</h2>
+          <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-500">
+            Browse project files respecting .gitignore, inspect read-only Git diffs, and launch
+            isolated terminal sessions inside your project directory.
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleOpenProject()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-md bg-sky-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-sky-400"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Select Project Folder
+          </button>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          {/* Left Explorer / Source Control Sidebar */}
+          <aside className="flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0e1116]">
+            <div className="grid grid-cols-2 border-b border-white/[0.07] bg-[#11141b] text-xs">
+              <button
+                type="button"
+                onClick={() => setSidebarTab('files')}
+                className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
+                  sidebarTab === 'files'
+                    ? 'border-b-2 border-sky-400 text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <FileCode2 className="h-3.5 w-3.5" />
+                Explorer
+              </button>
+              <button
+                type="button"
+                onClick={() => setSidebarTab('git')}
+                className={`flex items-center justify-center gap-1.5 py-2 font-medium ${
+                  sidebarTab === 'git'
+                    ? 'border-b-2 border-sky-400 text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <GitCompare className="h-3.5 w-3.5" />
+                Changes ({gitState?.changes.length ?? 0})
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1">
+              {sidebarTab === 'files' ? (
+                <FileTreePanel
+                  projectId={activeProject.id}
+                  dirCache={dirCache}
+                  expandedDirs={expandedDirs}
+                  selectedFilePath={
+                    activeTab?.kind === 'file' ? activeTab.relativePath : null
+                  }
+                  includeIgnored={includeIgnored}
+                  onToggleDir={(dir) => void toggleDirectory(dir)}
+                  onSelectFile={(relPath) => void openFileTab(relPath)}
+                  onToggleIncludeIgnored={() => void toggleIncludeIgnored()}
+                  onRefresh={() => void refreshActiveWorkspace()}
+                />
+              ) : (
+                <GitChangesPanel
+                  gitState={gitState}
+                  onOpenDiff={(relPath, staged) => void openDiffTab(relPath, staged)}
+                  onRefresh={() => void refreshActiveWorkspace()}
+                />
+              )}
+            </div>
+          </aside>
+
+          {/* Main File / Diff Viewer Area */}
+          <section className="flex min-w-0 flex-1 flex-col bg-[#0b0d10]">
+            {openTabs.length > 0 && (
+              <div
+                role="tablist"
+                aria-label="Open workspace files"
+                className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.07] bg-[#0e1116] px-2 py-1"
+              >
+                {openTabs.map((tab) => {
+                  const isActive = tab.id === activeTabId;
+                  return (
+                    <div
+                      key={tab.id}
+                      className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs ${
+                        isActive
+                          ? 'border-sky-500/40 bg-[#151a24] text-zinc-100'
+                          : 'border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => selectTab(tab.id)}
+                        title={tab.relativePath}
+                        className="max-w-[180px] truncate text-left"
+                      >
+                        {tab.title}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Close ${tab.title}`}
+                        onClick={() => closeTab(tab.id)}
+                        className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="min-h-0 flex-1">
+              {!activeTab ? (
+                <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
+                  <p className="text-zinc-300">Select a file or Git change to preview</p>
+                  <p className="mt-1">
+                    Source files render read-only with syntax highlighting; Git changes open a
+                    unified diff view.
+                  </p>
+                </div>
+              ) : activeTab.kind === 'file' ? (
+                <CodeViewer
+                  loading={activeTab.loading}
+                  fileResult={activeTab.fileResult}
+                  error={activeTab.error}
+                />
+              ) : (
+                <DiffViewer
+                  loading={activeTab.loading}
+                  diffResult={activeTab.diffResult}
+                  error={activeTab.error}
+                />
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

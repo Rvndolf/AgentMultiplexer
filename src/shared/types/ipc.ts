@@ -8,9 +8,18 @@ import type {
 import type {
   AddProjectInput,
   CreateWorktreeInput,
+  GitDiffRequest,
+  GitDiffResult,
   GitWorkingTreeStatus,
+  ListDirectoryRequest,
+  ListDirectoryResult,
   ProjectMetadata,
+  ProjectRegistryState,
   ProjectWorktreeInfo,
+  ReadFileRequest,
+  ReadFileResult,
+  WorkspaceChangedEvent,
+  WorkspaceGitStatusResult,
 } from './project';
 import type {
   AppPreferences,
@@ -61,6 +70,22 @@ export interface AgentMultiplexerApi {
     onExit(listener: (event: TerminalExitEvent) => void): UnsubscribeFn;
     onStatus(listener: (event: TerminalStatusEvent) => void): UnsubscribeFn;
   };
+  projects?: {
+    list(): Promise<IpcResult<ProjectRegistryState>>;
+    add(input: AddProjectInput): Promise<IpcResult<ProjectMetadata>>;
+    remove(projectId: string): Promise<IpcResult<void>>;
+    setActive(projectId: string | null): Promise<IpcResult<ProjectRegistryState>>;
+    getGitStatus(projectId: string): Promise<IpcResult<GitWorkingTreeStatus>>;
+    createWorktree?: (input: CreateWorktreeInput) => Promise<IpcResult<ProjectWorktreeInfo>>;
+  };
+  workspace?: {
+    listDirectory(request: ListDirectoryRequest): Promise<IpcResult<ListDirectoryResult>>;
+    readFile(request: ReadFileRequest): Promise<IpcResult<ReadFileResult>>;
+    getGitChanges(projectId: string): Promise<IpcResult<WorkspaceGitStatusResult>>;
+    getGitDiff(request: GitDiffRequest): Promise<IpcResult<GitDiffResult>>;
+    watchProject(projectId: string | null): Promise<IpcResult<void>>;
+    onChanged(listener: (event: WorkspaceChangedEvent) => void): UnsubscribeFn;
+  };
   agents?: {
     detectProviders(): Promise<IpcResult<AgentProviderStatus[]>>;
     listSessions(): Promise<IpcResult<AgentSession[]>>;
@@ -79,13 +104,6 @@ export interface AgentMultiplexerApi {
     cancel(taskId: string): Promise<IpcResult<TaskRecord>>;
     resubmitWithApproval(taskId: string, editedPrompt: string): Promise<IpcResult<TaskRecord>>;
     onUpdated(listener: (task: TaskRecord) => void): UnsubscribeFn;
-  };
-  projects?: {
-    list(): Promise<IpcResult<ProjectMetadata[]>>;
-    add(input: AddProjectInput): Promise<IpcResult<ProjectMetadata>>;
-    remove(projectId: string): Promise<IpcResult<void>>;
-    getGitStatus(projectId: string): Promise<IpcResult<GitWorkingTreeStatus>>;
-    createWorktree(input: CreateWorktreeInput): Promise<IpcResult<ProjectWorktreeInfo>>;
   };
   mcp?: {
     checkStatus(): Promise<IpcResult<McpConnectionStatus>>;

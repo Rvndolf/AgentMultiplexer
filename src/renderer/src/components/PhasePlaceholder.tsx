@@ -1,4 +1,4 @@
-import { Bot, FolderGit2, ListTodo, Terminal, type LucideIcon } from 'lucide-react';
+import { Bot, ListTodo, type LucideIcon } from 'lucide-react';
 import type { NavSection } from '@shared/constants/ipc';
 
 interface PhaseSectionConfig {
@@ -10,61 +10,37 @@ interface PhaseSectionConfig {
 }
 
 const SECTION_CONFIGS: Record<
-  Exclude<NavSection, 'overview' | 'settings'>,
+  Extract<NavSection, 'agents' | 'tasks'>,
   PhaseSectionConfig
 > = {
-  terminals: {
-    phase: 'Phase 2',
-    title: 'Terminal Multiplexer',
-    description:
-      'Independent node-pty sessions rendered with xterm.js. Tab switching preserves running background processes and scrollback.',
-    plannedCapabilities: [
-      'Create, rename, clear, resize, and terminate multiple PTY tabs',
-      'Select working directory per session',
-      'Track OS process status and exit codes independently',
-    ],
-    icon: Terminal,
-  },
   agents: {
-    phase: 'Phase 3',
-    title: 'Agent Workspace',
+    phase: 'Phase 3B',
+    title: 'Agent Workspace & Account Profiles',
     description:
-      'Launch and monitor Antigravity CLI (agy) sessions via ACP or structured CLI streaming using a modular provider interface.',
+      'Launch and monitor provider-independent coding agent adapters (Antigravity, OpenCode, Gemini CLI) with isolated account profiles and native conversation discovery.',
     plannedCapabilities: [
-      'Detect installed agy binary and version',
-      'Stream structured ACP / CLI output and permission prompts',
-      'Safely stop or inspect sessions while keeping terminals alive',
+      'Detect installed CLIs and display verified capabilities',
+      'Separate agent types, account profiles, instances, processes, and conversations',
+      'Stream structured ACP / CLI output and handle permission prompts safely',
     ],
     icon: Bot,
   },
   tasks: {
     phase: 'Phase 4',
-    title: 'Task Management & Orchestration',
+    title: 'Central Orchestrator Chat & Workflows',
     description:
-      'Organize tasks, route them to eligible sessions, track logs, and review recovery prompts before resubmitting interrupted work.',
+      'Natural-language Orchestrator Chat and Workflow View to decompose tasks, preview plans, dispatch scoped instructions across agents, and preserve recovery checkpoints.',
     plannedCapabilities: [
-      'Full lifecycle states (Backlog through Completed/Failed/Cancelled)',
-      'Capability-aware task routing',
-      'User-approved crash recovery context and prompt builder',
+      'Editable workflow plan preview before multi-agent dispatch',
+      'Sequential, parallel, and mixed DAG execution with provenance-tracked handoffs',
+      'Checkpoints and native-resume vs. structured-handoff recovery',
     ],
     icon: ListTodo,
-  },
-  projects: {
-    phase: 'Phase 5',
-    title: 'Project & Workspace Management',
-    description:
-      'Manage local Git repositories, inspect working tree status, launch scoped terminals, and create optional isolated worktrees.',
-    plannedCapabilities: [
-      'Add and remove local project directories',
-      'Read-only Git branch and dirty working tree indicators',
-      'Confirmation-gated Git worktree creation for agent isolation',
-    ],
-    icon: FolderGit2,
   },
 };
 
 interface PhasePlaceholderProps {
-  section: Exclude<NavSection, 'overview' | 'settings'>;
+  section: Extract<NavSection, 'agents' | 'tasks'>;
 }
 
 export function PhasePlaceholder({ section }: PhasePlaceholderProps) {
