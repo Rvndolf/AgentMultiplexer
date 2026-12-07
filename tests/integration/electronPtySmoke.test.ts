@@ -36,13 +36,33 @@ app.whenReady().then(() => {
   let out2 = '';
   let done1 = false;
   let done2 = false;
+  let exited1 = false;
+  let exited2 = false;
+  let finishing = false;
+
+  const maybeExit = () => {
+    if (exited1 && exited2) {
+      app.exit(0);
+    }
+  };
+
+  p1.onExit(() => {
+    exited1 = true;
+    if (finishing) maybeExit();
+  });
+
+  p2.onExit(() => {
+    exited2 = true;
+    if (finishing) maybeExit();
+  });
 
   const finishIfReady = () => {
-    if (done1 && done2) {
+    if (done1 && done2 && !finishing) {
+      finishing = true;
+      console.log('PTY_INTEGRATION_OK:' + p1.pid + ':' + p2.pid);
       p1.kill();
       p2.kill();
-      console.log('PTY_INTEGRATION_OK:' + p1.pid + ':' + p2.pid);
-      app.exit(0);
+      setTimeout(() => app.exit(0), 1000);
     }
   };
 

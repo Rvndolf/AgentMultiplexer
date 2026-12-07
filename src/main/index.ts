@@ -3,8 +3,11 @@ import { IPC_CHANNELS } from '@shared/constants/ipc';
 import { registerIpcHandlers } from './ipc/registerHandlers';
 import { getPlatformInfo } from './platform/platformInfo';
 import { AccountManager } from './services/agent/accountManager';
+import { AgentEnvironmentManager } from './services/agent/agentEnvironmentManager';
 import { ConversationManager } from './services/agent/conversationManager';
 import { ProviderRegistry } from './services/agent/providerRegistry';
+import { AgentActivityService } from './services/activity/agentActivityService';
+import { ChatSessionService } from './services/chat/chatSessionService';
 import { ShutdownManager } from './services/lifecycle/shutdownManager';
 import { rootLogger } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
@@ -20,6 +23,8 @@ const logger = rootLogger.child('main');
 let mainWindow: BrowserWindow | null = null;
 let terminalManager: TerminalManager | null = null;
 let projectWatcherService: ProjectWatcherService | null = null;
+let agentEnvironmentManager: AgentEnvironmentManager | null = null;
+let agentActivityService: AgentActivityService | null = null;
 
 const shutdownManager = new ShutdownManager({
   stopWatchers: () => {
@@ -29,6 +34,10 @@ const shutdownManager = new ShutdownManager({
     if (terminalManager) {
       await terminalManager.disposeAllAsync(1500);
     }
+  },
+  extraCleanup: () => {
+    agentEnvironmentManager?.disposeAll();
+    agentActivityService?.dispose();
   },
   exitApp: (exitCode) => {
     app.exit(exitCode);
@@ -74,9 +83,26 @@ async function bootstrap(): Promise<void> {
     onData: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_DATA, event),
     onExit: (event) => {
       void conversationManager.markTerminalEnded(event.terminalId, event.exitCode);
+      agentEnvironmentManager?.handleTerminalExit(event.terminalId, event.exitCode);
+      agentActivityService?.handleTerminalExit(event.terminalId, event.exitCode);
       sendToMainWindow(IPC_CHANNELS.TERMINAL_EXIT, event);
     },
     onStatus: (event) => sendToMainWindow(IPC_CHANNELS.TERMINAL_STATUS, event),
+  });
+
+  agentActivityService = new AgentActivityService((entries) => {
+    sendToMainWindow(IPC_CHANNELS.ACTIVITY_UPDATED, entries);
+  });
+
+  agentEnvironmentManager = new AgentEnvironmentManager({
+    providerRegistry,
+    terminalManager,
+    preferencesService,
+    accountManager,
+    onSlotUpdated: (slot) => {
+      agentActivityService?.syncFromEnvironmentSlot(slot);
+      sendToMainWindow(IPC_CHANNELS.ENV_UPDATED, slot);
+    },
   });
 
   const projectFileService = new ProjectFileService();
@@ -85,6 +111,12 @@ async function bootstrap(): Promise<void> {
     userDataPath,
     projectGitService,
   );
+  const chatSessionService = new ChatSessionService({
+    storageDir: userDataPath,
+    projectWorkspaceService,
+    agentEnvironmentManager,
+    agentActivityService,
+  });
   const projectState = await projectWorkspaceService.list();
 
   projectWatcherService = new ProjectWatcherService((event) => {
@@ -103,6 +135,7 @@ async function bootstrap(): Promise<void> {
     );
     if (activeProject) {
       projectWatcherService.watchProject(activeProject.id, activeProject.rootPath);
+      void agentEnvironmentManager.ensureProjectEnvironments(activeProject);
     }
   }
 
@@ -116,6 +149,9 @@ async function bootstrap(): Promise<void> {
     providerRegistry,
     accountManager,
     conversationManager,
+    agentEnvironmentManager,
+    agentActivityService,
+    chatSessionService,
     getMainWindow: () => mainWindow,
   });
 

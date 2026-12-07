@@ -14,7 +14,7 @@ Inspected on local development machine (`Darwin 25.5.0`, Apple Silicon `arm64`):
 | C++ Toolchain | Xcode CLT (`/Library/Developer/CommandLineTools`) + Python `3.9.6` | Required by `node-gyp` for compiling `node-pty`. |
 | Antigravity CLI | `agy` `1.5.25` at `/opt/homebrew/bin/agy` (`Mach-O 64-bit arm64`) | Supports interactive TUI, `-p`/`--output-format stream-json`, `--conversation`/`--resume`, `agy acp`, `agy conversations list`, `agy mcp`. |
 | OpenCode CLI | `opencode` `v2.4.3` at `/opt/homebrew/bin/opencode` | Supports `opencode acp`, `opencode run`, `opencode session`, `opencode mcp`, `opencode auth`, `--worktree`. |
-| Gemini CLI / Claude Code / Codex | Not installed locally | Planned adapter integrations behind the provider-independent `AgentAdapter` boundary. |
+| Codex CLI / Claude Code | Optional / Pending local install | Planned / implemented adapter integrations behind the provider-independent `ProviderAdapter` boundary (`CodexAdapter` implemented; Claude Code future). |
 
 ### Electron & `node-pty` Compatibility Strategy
 - Electron (`45.6.1`) bundles its own Node.js ABI independent of host Node `v25.2.0`.
@@ -32,7 +32,7 @@ AgentMultiplexer uses a strict separation of responsibilities across Electron Ma
 2. **Preload Bridge (`src/preload/`)**: Narrow `contextBridge` API (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`).
 3. **Orchestration Layer (`src/main/services/orchestrator/`, Phase 4)**: Natural-language request decomposition, plan preview/approval, scoped instruction generation, dependency-aware sequential/parallel execution, artifact handoffs, and result synthesis.
 4. **Workflow & Task Layer (`src/main/services/task/`, Phase 4)**: Persistent workflows, tasks, 8-state lifecycle, checkpoints, and native-resumption vs. structured-handoff recovery.
-5. **Agent Adapter & Account Layer (`src/main/services/agent/`, Phase 3)**: Provider-independent `AgentAdapter` registry (`Antigravity`, `OpenCode`, `Gemini CLI`, `Claude Code`, `Codex`, custom CLIs), capability declarations, independent `AccountProfile` isolation, and `ConversationManager` for native session discovery/resumption.
+5. **Agent Adapter & Account Layer (`src/main/services/agent/`, Phase 3B/3C)**: Provider-independent `ProviderAdapter` registry (`Antigravity`, `Codex CLI`, `OpenCode`, and extensible custom CLIs), capability declarations, independent `AccountProfile` isolation, and `ConversationManager` for native session discovery/resumption.
 6. **Execution & Workspace Layer (`src/main/services/terminal/`, `project/`, `mcp/`, Phases 2, 5, 6)**: `node-pty` pseudoterminals, OS process registry, Git status/worktree isolation, and optional permission-gated MCP tool servers.
 7. **Persistence & Security Layer (`src/main/services/persistence/`, `logging/`)**: Atomic JSON storage behind `StorageRepository<T>` (evaluating SQLite later only when justified), Zod IPC validation, redacted structured logging, and strict approval gates.
 

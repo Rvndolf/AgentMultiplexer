@@ -3,17 +3,24 @@ import type {
   CreateAccountProfileInput,
   UpdateAccountProfileInput,
 } from './account';
+import type { AgentActivityEntry } from './activity';
 import type {
   LaunchProviderTerminalRequest,
   ProviderId,
   ProviderInfo,
 } from './agent';
+import type {
+  ChatThread,
+  SubmitChatPromptRequest,
+  SubmitChatPromptResult,
+} from './chat';
 import type { AppInfo, IpcResult } from './common';
 import type {
   ConversationRecord,
   DiscoveredNativeConversation,
   ResumeConversationRequest,
 } from './conversation';
+import type { AgentEnvironmentSlot } from './environment';
 import type {
   AddProjectInput,
   CreateEntryRequest,
@@ -137,6 +144,20 @@ export interface AgentMultiplexerApi {
       terminal: TerminalSession;
       conversation: ConversationRecord;
     }>>;
+  };
+  environments?: {
+    ensureProject(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>>;
+    list(projectId?: string): Promise<IpcResult<AgentEnvironmentSlot[]>>;
+    onUpdated(listener: (slot: AgentEnvironmentSlot) => void): UnsubscribeFn;
+  };
+  activity?: {
+    list(projectId?: string): Promise<IpcResult<AgentActivityEntry[]>>;
+    onUpdated(listener: (entries: AgentActivityEntry[]) => void): UnsubscribeFn;
+  };
+  chat?: {
+    getThread(projectId: string): Promise<IpcResult<ChatThread>>;
+    submitPrompt(request: SubmitChatPromptRequest): Promise<IpcResult<SubmitChatPromptResult>>;
+    clearThread(projectId: string): Promise<IpcResult<ChatThread>>;
   };
   tasks?: {
     list(): Promise<IpcResult<TaskRecord[]>>;

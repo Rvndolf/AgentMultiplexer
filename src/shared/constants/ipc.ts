@@ -49,6 +49,16 @@ export const IPC_CHANNELS = {
   CONVERSATION_DISCOVER: 'conversation:discover',
   CONVERSATION_RESUME: 'conversation:resume',
 
+  // Agent Environments, Activity & Chat (Phase 3C)
+  ENV_ENSURE_PROJECT: 'env:ensure-project',
+  ENV_LIST: 'env:list',
+  ENV_UPDATED: 'env:updated',
+  ACTIVITY_LIST: 'activity:list',
+  ACTIVITY_UPDATED: 'activity:updated',
+  CHAT_GET_THREAD: 'chat:get-thread',
+  CHAT_SUBMIT_PROMPT: 'chat:submit-prompt',
+  CHAT_CLEAR_THREAD: 'chat:clear-thread',
+
   // Tasks (Phase 4)
   TASK_LIST: 'task:list',
   TASK_CREATE: 'task:create',

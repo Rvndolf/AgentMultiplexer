@@ -3,10 +3,13 @@ import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type {
   AccountProfile,
   AddProjectInput,
+  AgentActivityEntry,
+  AgentEnvironmentSlot,
   AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ChatThread,
   ConversationRecord,
   CreateAccountProfileInput,
   CreateEntryRequest,
@@ -33,6 +36,8 @@ import type {
   RenameTerminalRequest,
   ResizeTerminalRequest,
   ResumeConversationRequest,
+  SubmitChatPromptRequest,
+  SubmitChatPromptResult,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
@@ -206,6 +211,36 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
         }>
       > {
         return ipcRenderer.invoke(IPC_CHANNELS.CONVERSATION_RESUME, request);
+      },
+    },
+    environments: {
+      ensureProject(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ENV_ENSURE_PROJECT, projectId);
+      },
+      list(projectId?: string): Promise<IpcResult<AgentEnvironmentSlot[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ENV_LIST, projectId);
+      },
+      onUpdated(listener: (slot: AgentEnvironmentSlot) => void): UnsubscribeFn {
+        return subscribe<AgentEnvironmentSlot>(IPC_CHANNELS.ENV_UPDATED, listener);
+      },
+    },
+    activity: {
+      list(projectId?: string): Promise<IpcResult<AgentActivityEntry[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ACTIVITY_LIST, projectId);
+      },
+      onUpdated(listener: (entries: AgentActivityEntry[]) => void): UnsubscribeFn {
+        return subscribe<AgentActivityEntry[]>(IPC_CHANNELS.ACTIVITY_UPDATED, listener);
+      },
+    },
+    chat: {
+      getThread(projectId: string): Promise<IpcResult<ChatThread>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.CHAT_GET_THREAD, projectId);
+      },
+      submitPrompt(request: SubmitChatPromptRequest): Promise<IpcResult<SubmitChatPromptResult>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.CHAT_SUBMIT_PROMPT, request);
+      },
+      clearThread(projectId: string): Promise<IpcResult<ChatThread>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.CHAT_CLEAR_THREAD, projectId);
       },
     },
   };

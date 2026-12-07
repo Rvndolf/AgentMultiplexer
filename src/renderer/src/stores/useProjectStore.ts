@@ -87,6 +87,7 @@ interface ProjectStoreState {
   clearError: () => void;
   setSidebarTab: (tab: 'files' | 'git') => void;
   toggleBottomTerminal: () => void;
+  setBottomTerminalOpen: (open: boolean) => void;
   setWorkspaceTerminalHeight: (heightPx: number) => void;
   initWorkspaceBridge: () => UnsubscribeFn;
   loadProjects: () => Promise<void>;
@@ -120,7 +121,7 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   openTabs: [],
   activeTabId: null,
   sidebarTab: 'files',
-  isBottomTerminalOpen: true,
+  isBottomTerminalOpen: false,
   workspaceTerminalHeight: readInitialTerminalHeight(),
   isLoading: false,
   error: null,
@@ -131,6 +132,8 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
 
   toggleBottomTerminal: () =>
     set((state) => ({ isBottomTerminalOpen: !state.isBottomTerminalOpen })),
+
+  setBottomTerminalOpen: (open) => set({ isBottomTerminalOpen: open }),
 
   setWorkspaceTerminalHeight: (heightPx) => {
     const clamped = Math.max(140, Math.min(680, Math.round(heightPx)));

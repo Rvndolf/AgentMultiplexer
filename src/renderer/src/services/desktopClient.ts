@@ -1,10 +1,13 @@
 import type {
   AccountProfile,
   AddProjectInput,
+  AgentActivityEntry,
+  AgentEnvironmentSlot,
   AgentMultiplexerApi,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ChatThread,
   ConversationRecord,
   CreateAccountProfileInput,
   CreateEntryRequest,
@@ -29,6 +32,8 @@ import type {
   RenameEntryRequest,
   RenameEntryResult,
   ResumeConversationRequest,
+  SubmitChatPromptRequest,
+  SubmitChatPromptResult,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
@@ -327,6 +332,85 @@ export const desktopClient = {
     }> {
       const res = await getConversationsBridge().resume(request);
       return unwrapResult(res);
+    },
+  },
+
+  environments: {
+    async ensureProject(projectId: string): Promise<AgentEnvironmentSlot[]> {
+      const envBridge = getBridge().environments;
+      if (!envBridge) {
+        return [];
+      }
+      return unwrapResult(await envBridge.ensureProject(projectId));
+    },
+
+    async list(projectId?: string): Promise<AgentEnvironmentSlot[]> {
+      const envBridge = getBridge().environments;
+      if (!envBridge) {
+        return [];
+      }
+      return unwrapResult(await envBridge.list(projectId));
+    },
+
+    onUpdated(listener: (slot: AgentEnvironmentSlot) => void): UnsubscribeFn {
+      const envBridge = getBridge().environments;
+      if (!envBridge) {
+        return () => {};
+      }
+      return envBridge.onUpdated(listener);
+    },
+  },
+
+  activity: {
+    async list(projectId?: string): Promise<AgentActivityEntry[]> {
+      const activityBridge = getBridge().activity;
+      if (!activityBridge) {
+        return [];
+      }
+      return unwrapResult(await activityBridge.list(projectId));
+    },
+
+    onUpdated(listener: (entries: AgentActivityEntry[]) => void): UnsubscribeFn {
+      const activityBridge = getBridge().activity;
+      if (!activityBridge) {
+        return () => {};
+      }
+      return activityBridge.onUpdated(listener);
+    },
+  },
+
+  chat: {
+    async getThread(projectId: string): Promise<ChatThread> {
+      const chatBridge = getBridge().chat;
+      if (!chatBridge) {
+        const now = new Date().toISOString();
+        return {
+          schemaVersion: 1,
+          id: `fallback-${projectId}`,
+          projectId,
+          title: 'Workspace Chat',
+          createdAt: now,
+          updatedAt: now,
+          messages: [],
+        };
+      }
+      return unwrapResult(await chatBridge.getThread(projectId));
+    },
+
+    async submitPrompt(request: SubmitChatPromptRequest): Promise<SubmitChatPromptResult> {
+      const chatBridge = getBridge().chat;
+      if (!chatBridge) {
+        throw new Error('Workspace Chat IPC bridge is unavailable.');
+      }
+      return unwrapResult(await chatBridge.submitPrompt(request));
+    },
+
+    async clearThread(projectId: string): Promise<ChatThread> {
+      const chatBridge = getBridge().chat;
+      if (!chatBridge) {
+        throw new Error('Workspace Chat IPC bridge is unavailable.');
+      }
+      return unwrapResult(await chatBridge.clearThread(projectId));
     },
   },
 };

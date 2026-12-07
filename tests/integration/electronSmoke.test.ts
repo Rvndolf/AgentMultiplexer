@@ -41,17 +41,19 @@ describe('Electron Phase 1 Smoke Launch', () => {
       });
 
       let output = '';
+      let terminating = false;
       const timeout = setTimeout(() => {
+        terminating = true;
         child.kill('SIGTERM');
         reject(new Error(`Electron smoke launch timed out. Output:\n${output}`));
       }, 15000);
 
       const handleChunk = (chunk: Buffer) => {
         output += chunk.toString('utf8');
-        if (output.includes('AgentMultiplexer main process initialized')) {
+        if (!terminating && output.includes('AgentMultiplexer main process initialized')) {
+          terminating = true;
           clearTimeout(timeout);
           child.kill('SIGTERM');
-          resolve(output);
         }
       };
 
@@ -61,15 +63,17 @@ describe('Electron Phase 1 Smoke Launch', () => {
         clearTimeout(timeout);
         reject(err);
       });
-      child.on('exit', (code) => {
-        if (!output.includes('AgentMultiplexer main process initialized')) {
-          clearTimeout(timeout);
+      child.on('close', (code) => {
+        clearTimeout(timeout);
+        if (terminating && output.includes('AgentMultiplexer main process initialized')) {
+          resolve(output);
+        } else {
           reject(new Error(`Electron exited prematurely with code ${String(code)}. Output:\n${output}`));
         }
       });
     });
 
-    expect(logs).toContain('Registered Phase 1, Phase 2, Phase 3A, and Phase 3B IPC handlers');
+    expect(logs).toContain('Registered Phase 1, Phase 2, Phase 3A, Phase 3B, and Phase 3C IPC handlers');
     expect(logs).toContain('AgentMultiplexer main process initialized');
 
     const persistedRaw = await fs.readFile(path.join(userDataDir, 'preferences.json'), 'utf8');

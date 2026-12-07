@@ -24,7 +24,7 @@ flowchart TB
         IPC["Zod IPC Validation (Phase 1)"]
         Orch["Orchestrator & Role Engine (Phase 4 — OS-Agnostic)"]
         CtxMgr["Centralized Context Manager & Handoffs (Phase 4 — OS-Agnostic)"]
-        Adapters["ProviderAdapter Registry: Antigravity, Gemini CLI, OpenCode (Phase 3B)"]
+        Adapters["ProviderAdapter Registry: Antigravity, Codex CLI, OpenCode (Phase 3B/3C)"]
         AcctMgr["AccountProfile Manager (Phase 3B)"]
         ConvoMgr["ConversationManager (Phase 3B)"]
         TermMgr["TerminalManager (node-pty) (Phase 2)"]
@@ -66,7 +66,7 @@ flowchart TB
 - **Provider Sub-Navigation inside Terminals**:
   - `All Terminals` *(multi-panel workspace across all providers)*
   - `Antigravity`
-  - `Gemini CLI`
+  - `Codex CLI`
   - `OpenCode`
 
 ### Multi-Terminal Layout Engine (`All Terminals`)

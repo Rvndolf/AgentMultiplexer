@@ -5,8 +5,11 @@ import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type { AppInfo } from '@shared/types';
 import { detectAvailableShells } from '../platform/shellDetector';
 import type { AccountManager } from '../services/agent/accountManager';
+import type { AgentEnvironmentManager } from '../services/agent/agentEnvironmentManager';
+import type { AgentActivityService } from '../services/activity/agentActivityService';
 import type { ConversationManager } from '../services/agent/conversationManager';
 import type { ProviderRegistry } from '../services/agent/providerRegistry';
+import type { ChatSessionService } from '../services/chat/chatSessionService';
 import { rootLogger } from '../services/logging/logger';
 import {
   appPreferencesPatchSchema,
@@ -20,6 +23,7 @@ import type { TerminalManager } from '../services/terminal/terminalManager';
 import { registerAgentHandlers } from './agentHandlers';
 import { registerProjectHandlers } from './projectHandlers';
 import { registerTerminalHandlers } from './terminalHandlers';
+import { registerWorkspaceCollabHandlers } from './workspaceCollabHandlers';
 import { ipcErr, ipcOk, runValidatedIpc, selectDirectorySchema } from './validation';
 
 const logger = rootLogger.child('ipc');
@@ -34,6 +38,9 @@ export interface IpcDependencies {
   providerRegistry: ProviderRegistry;
   accountManager: AccountManager;
   conversationManager: ConversationManager;
+  agentEnvironmentManager: AgentEnvironmentManager;
+  agentActivityService: AgentActivityService;
+  chatSessionService: ChatSessionService;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -119,6 +126,13 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     projectFileService: deps.projectFileService,
     projectGitService: deps.projectGitService,
     projectWatcherService: deps.projectWatcherService,
+    onProjectActivated: (project) => {
+      void deps.agentEnvironmentManager.ensureProjectEnvironments(project);
+    },
+    onProjectRemoved: (projectId) => {
+      deps.agentEnvironmentManager.releaseProject(projectId);
+      deps.agentActivityService.clearProject(projectId);
+    },
   });
   registerAgentHandlers({
     preferencesService: deps.preferencesService,
@@ -128,6 +142,12 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     projectWorkspaceService: deps.projectWorkspaceService,
     terminalManager: deps.terminalManager,
   });
+  registerWorkspaceCollabHandlers({
+    projectWorkspaceService: deps.projectWorkspaceService,
+    agentEnvironmentManager: deps.agentEnvironmentManager,
+    agentActivityService: deps.agentActivityService,
+    chatSessionService: deps.chatSessionService,
+  });
 
-  logger.info('Registered Phase 1, Phase 2, Phase 3A, and Phase 3B IPC handlers');
+  logger.info('Registered Phase 1, Phase 2, Phase 3A, Phase 3B, and Phase 3C IPC handlers');
 }

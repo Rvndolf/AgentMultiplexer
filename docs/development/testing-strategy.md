@@ -50,6 +50,6 @@ Every major subsystem must be verified on its intended target OS using native Gi
 | Terminal Creation, Multi-PTY, Resize, Minimize/Restore, Kill | Zsh & Bash (`forkpty`) | PowerShell, `cmd.exe`, Git Bash (`ConPTY`) + Unicode/ANSI | Bash & Zsh (`forkpty`) |
 | Project File Browsing & Path Confinement | `/Users/...`, symlinks, spaces | Drive letters (`C:\...`), case-insensitivity, spaces, symlinks | POSIX paths, non-recursive watcher fallback |
 | Git Integration & Worktrees | Apple Git / Homebrew Git | Git for Windows (no `/dev/null` dependency) | System Git |
-| Provider Detection, Accounts & Native Resume | `agy`, `opencode`, `gemini` | `.exe`/`.cmd` via `where` + `PATHEXT` | `PATH` + `~/.local/bin` |
+| Provider Detection, Accounts & Native Resume | `agy`, `opencode`, `codex` | `.exe`/`.cmd` via `where` + `PATHEXT` | `PATH` + `~/.local/bin` |
 | Context Handoffs & Orchestration | OS-agnostic unit/workflow tests | OS-agnostic unit/workflow tests | OS-agnostic unit/workflow tests |
 | Packaging & Native `node-pty` Unpack | `.dmg` / `.zip` | `MakerSquirrel` / `.zip` | `MakerDeb` / `MakerRpm` |

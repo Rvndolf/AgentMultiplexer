@@ -559,7 +559,7 @@ describe('Phase 3B Usability Refinements', () => {
     expect(useProjectStore.getState().isBottomTerminalOpen).toBe(false);
     expect(mockTerms.get(1)?.disposed).toBe(false);
 
-    fireEvent.click(screen.getByRole('button', { name: /Show Terminal/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Dev Terminals/ }));
     expect(useProjectStore.getState().isBottomTerminalOpen).toBe(true);
     expect(mockTerms.get(1)?.disposed).toBe(false);
 

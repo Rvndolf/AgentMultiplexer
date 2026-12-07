@@ -7,7 +7,7 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   },
   workspace: {
     title: 'Workspace',
-    subtitle: 'Project explorer, read-only code & diff viewer, and integrated terminals',
+    subtitle: 'Project explorer, editable files, agent chatbox, and live activity overlay',
   },
   terminals: {
     title: 'Terminals',

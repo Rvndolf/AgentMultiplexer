@@ -5,6 +5,7 @@ import type { ProjectFileService } from '../services/project/projectFileService'
 import type { ProjectGitService } from '../services/project/projectGitService';
 import type { ProjectWatcherService } from '../services/project/projectWatcherService';
 import type { ProjectWorkspaceService } from '../services/project/projectWorkspaceService';
+import type { ProjectMetadata } from '@shared/types';
 import { runValidatedIpc } from './validation';
 
 export const addProjectSchema = z
@@ -86,6 +87,8 @@ export interface ProjectIpcDependencies {
   projectFileService: ProjectFileService;
   projectGitService: ProjectGitService;
   projectWatcherService: ProjectWatcherService;
+  onProjectActivated?: (project: ProjectMetadata) => void;
+  onProjectRemoved?: (projectId: string) => void;
 }
 
 export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
@@ -104,6 +107,7 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
     return runValidatedIpc(addProjectSchema, rawInput, async (input) => {
       const added = await projectWorkspaceService.add(input);
       projectWatcherService.watchProject(added.id, added.rootPath);
+      deps.onProjectActivated?.(added);
       return added;
     });
   });
@@ -113,6 +117,7 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
       projectIdSchema,
       { projectId: rawProjectId },
       async ({ projectId }) => {
+        deps.onProjectRemoved?.(projectId);
         await projectWorkspaceService.remove(projectId);
         const state = await projectWorkspaceService.list();
         if (state.activeProjectId) {
@@ -121,6 +126,9 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
             nextActive?.id ?? null,
             nextActive?.rootPath ?? null,
           );
+          if (nextActive) {
+            deps.onProjectActivated?.(nextActive);
+          }
         } else {
           projectWatcherService.watchProject(null, null);
         }
@@ -138,6 +146,9 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
           ? nextState.projects.find((item) => item.id === nextState.activeProjectId)
           : undefined;
         projectWatcherService.watchProject(active?.id ?? null, active?.rootPath ?? null);
+        if (active) {
+          deps.onProjectActivated?.(active);
+        }
         return nextState;
       },
     );

@@ -10,8 +10,10 @@ import { ProjectsManagerView } from './features/projects/ProjectsManagerView';
 import { SettingsView } from './features/settings/SettingsView';
 import { TerminalWorkspace } from './features/terminals/TerminalWorkspace';
 import { ProjectWorkspaceView } from './features/workspace/ProjectWorkspaceView';
+import { useActivityStore } from './stores/useActivityStore';
 import { useAgentStore } from './stores/useAgentStore';
 import { useAppStore } from './stores/useAppStore';
+import { useChatStore } from './stores/useChatStore';
 import { useProjectStore } from './stores/useProjectStore';
 import { useTerminalStore } from './stores/useTerminalStore';
 
@@ -63,10 +65,14 @@ export function App() {
     launchProviderTerminal,
   } = useAgentStore();
 
+  const { initActivityBridge, ensureProjectEnvironments } = useActivityStore();
+  const { loadThread } = useChatStore();
+
   useEffect(() => {
     void initialize();
     const unsubTerminals = initEventBridge();
     const unsubWorkspace = initWorkspaceBridge();
+    const unsubActivity = initActivityBridge();
     void loadSessions();
     void loadProjects();
     void initializeAgentWorkspace();
@@ -74,11 +80,13 @@ export function App() {
     return () => {
       unsubTerminals();
       unsubWorkspace();
+      unsubActivity();
     };
   }, [
     initialize,
     initEventBridge,
     initWorkspaceBridge,
+    initActivityBridge,
     loadSessions,
     loadProjects,
     initializeAgentWorkspace,
@@ -102,6 +110,14 @@ export function App() {
   }, [setActiveSection]);
 
   const activeProject = projects.find((item) => item.id === activeProjectId) ?? null;
+
+  useEffect(() => {
+    if (!activeProject?.id) {
+      return;
+    }
+    void ensureProjectEnvironments(activeProject.id).then(() => loadSessions());
+    void loadThread(activeProject.id);
+  }, [activeProject?.id, ensureProjectEnvironments, loadThread, loadSessions]);
 
   const activeTerminalCount = sessions.filter(
     (item) => item.status === 'running' || item.status === 'starting',
@@ -225,6 +241,7 @@ export function App() {
                   <ProjectWorkspaceView
                     onBrowseDirectory={browseDirectory}
                     onLaunchProjectTerminal={handleLaunchProjectTerminal}
+                    onInspectAgentTerminal={(terminalId) => selectTerminal(terminalId)}
                   />
                 )}
 

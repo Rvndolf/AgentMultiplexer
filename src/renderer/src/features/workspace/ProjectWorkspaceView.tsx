@@ -9,7 +9,11 @@ import {
   X,
 } from 'lucide-react';
 import type { FileTreeNode } from '@shared/types';
+import { useActivityStore } from '../../stores/useActivityStore';
+import { useChatStore } from '../../stores/useChatStore';
 import { useProjectStore, type WorkspaceViewerTab } from '../../stores/useProjectStore';
+import { AgentActivityOverlay } from '../activity/AgentActivityOverlay';
+import { ChatWorkspacePanel } from '../chat/ChatWorkspacePanel';
 import { CodeViewer } from './CodeViewer';
 import { DiffViewer } from './DiffViewer';
 import { FileTreePanel } from './FileTreePanel';
@@ -18,11 +22,13 @@ import { GitChangesPanel } from './GitChangesPanel';
 interface ProjectWorkspaceViewProps {
   onBrowseDirectory: (defaultPath?: string) => Promise<string | null>;
   onLaunchProjectTerminal: (projectId: string, rootPath: string) => Promise<void>;
+  onInspectAgentTerminal?: (terminalId: string) => void;
 }
 
 export function ProjectWorkspaceView({
   onBrowseDirectory,
   onLaunchProjectTerminal,
+  onInspectAgentTerminal,
 }: ProjectWorkspaceViewProps) {
   const {
     projects,
@@ -39,6 +45,7 @@ export function ProjectWorkspaceView({
     clearError,
     setSidebarTab,
     toggleBottomTerminal,
+    setBottomTerminalOpen,
     addProjectPath,
     selectActiveProject,
     toggleDirectory,
@@ -72,6 +79,31 @@ export function ProjectWorkspaceView({
   const dirCache = activeProject ? (dirCacheByProject[activeProject.id] ?? {}) : {};
   const expandedDirs = activeProject ? (expandedDirsByProject[activeProject.id] ?? {}) : {};
   const gitState = activeProject ? (gitByProject[activeProject.id] ?? null) : null;
+
+  const {
+    entries: activityEntries,
+    environmentsByProject,
+    isOverlayExpanded,
+    toggleOverlayExpanded,
+  } = useActivityStore();
+
+  const {
+    threadsByProject,
+    isLoading: isChatLoading,
+    isSubmitting: isChatSubmitting,
+    error: chatError,
+    clearError: clearChatError,
+    submitPrompt,
+    clearThread,
+  } = useChatStore();
+
+  const projectActivities = activeProject
+    ? activityEntries.filter((e) => e.projectId === activeProject.id)
+    : [];
+  const projectEnvironments = activeProject
+    ? (environmentsByProject[activeProject.id] ?? [])
+    : [];
+  const projectThread = activeProject ? (threadsByProject[activeProject.id] ?? null) : null;
 
   const handleOpenProject = async () => {
     const selected = await onBrowseDirectory(activeProject?.rootPath);
@@ -141,6 +173,8 @@ export function ProjectWorkspaceView({
           <button
             type="button"
             onClick={toggleBottomTerminal}
+            aria-pressed={isBottomTerminalOpen}
+            title={isBottomTerminalOpen ? 'Hide Developer Terminals' : 'Show Developer Terminals'}
             className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs ${
               isBottomTerminalOpen
                 ? 'border-sky-500/40 bg-sky-500/15 text-sky-200'
@@ -148,7 +182,7 @@ export function ProjectWorkspaceView({
             }`}
           >
             <PanelBottom className="h-3.5 w-3.5" />
-            {isBottomTerminalOpen ? 'Hide Terminal' : 'Show Terminal'}
+            {isBottomTerminalOpen ? 'Hide Dev Terminals' : 'Dev Terminals'}
           </button>
         </div>
       </div>
@@ -248,83 +282,104 @@ export function ProjectWorkspaceView({
             </div>
           </aside>
 
-          {/* Main File / Diff Viewer Area */}
-          <section className="flex min-w-0 flex-1 flex-col bg-[#0b0d10]">
+          {/* Main Canvas: Floating Activity Overlay + Collapsible Editor Tabs + Agent Chatbox */}
+          <section className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0b0d10]">
+            <AgentActivityOverlay
+              entries={projectActivities}
+              isExpanded={isOverlayExpanded}
+              onToggleExpand={toggleOverlayExpanded}
+              onInspectTerminal={(terminalId) => {
+                setBottomTerminalOpen(true);
+                onInspectAgentTerminal?.(terminalId);
+              }}
+            />
+
             {openTabs.length > 0 && (
-              <div
-                role="tablist"
-                aria-label="Open workspace files"
-                className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.07] bg-[#0e1116] px-2 py-1"
-              >
-                {openTabs.map((tab) => {
-                  const isActive = tab.id === activeTabId;
-                  return (
-                    <div
-                      key={tab.id}
-                      className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs ${
-                        isActive
-                          ? 'border-sky-500/40 bg-[#151a24] text-zinc-100'
-                          : 'border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        onClick={() => selectTab(tab.id)}
-                        title={tab.relativePath}
-                        className="flex max-w-[180px] items-center gap-1 truncate text-left"
+              <div className="flex h-[44%] min-h-[180px] shrink-0 flex-col border-b border-white/[0.08]">
+                <div
+                  role="tablist"
+                  aria-label="Open workspace files"
+                  className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.07] bg-[#0e1116] px-2 py-1 pr-44"
+                >
+                  {openTabs.map((tab) => {
+                    const isActive = tab.id === activeTabId;
+                    return (
+                      <div
+                        key={tab.id}
+                        className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-xs ${
+                          isActive
+                            ? 'border-sky-500/40 bg-[#151a24] text-zinc-100'
+                            : 'border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                        }`}
                       >
-                        <span className="truncate">{tab.title}</span>
-                        {tab.kind === 'file' && tab.isDirty && (
-                          <span aria-label="Unsaved changes" className="text-amber-400">
-                            ●
-                          </span>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Close ${tab.title}`}
-                        onClick={() => handleRequestCloseTab(tab)}
-                        className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  );
-                })}
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={isActive}
+                          onClick={() => selectTab(tab.id)}
+                          title={tab.relativePath}
+                          className="flex max-w-[180px] items-center gap-1 truncate text-left"
+                        >
+                          <span className="truncate">{tab.title}</span>
+                          {tab.kind === 'file' && tab.isDirty && (
+                            <span aria-label="Unsaved changes" className="text-amber-400">
+                              ●
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Close ${tab.title}`}
+                          onClick={() => handleRequestCloseTab(tab)}
+                          className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="min-h-0 flex-1">
+                  {activeTab?.kind === 'file' ? (
+                    <CodeViewer
+                      loading={activeTab.loading}
+                      fileResult={activeTab.fileResult}
+                      draftContent={activeTab.draftContent}
+                      isDirty={activeTab.isDirty}
+                      isSaving={activeTab.isSaving}
+                      externalModifiedWhileDirty={activeTab.externalModifiedWhileDirty}
+                      error={activeTab.error}
+                      onChangeContent={(content) => updateFileDraft(activeTab.id, content)}
+                      onSave={() => void saveFileTab(activeTab.id)}
+                      onRevert={() => revertFileDraft(activeTab.id)}
+                    />
+                  ) : activeTab ? (
+                    <DiffViewer
+                      loading={activeTab.loading}
+                      diffResult={activeTab.diffResult}
+                      error={activeTab.error}
+                    />
+                  ) : null}
+                </div>
               </div>
             )}
 
             <div className="min-h-0 flex-1">
-              {!activeTab ? (
-                <div className="flex h-full flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
-                  <p className="text-zinc-300">Select or create a file to edit</p>
-                  <p className="mt-1">
-                    Edit project files directly with Ctrl/Cmd+S saving, or inspect unified Git diffs
-                    from the Changes panel.
-                  </p>
-                </div>
-              ) : activeTab.kind === 'file' ? (
-                <CodeViewer
-                  loading={activeTab.loading}
-                  fileResult={activeTab.fileResult}
-                  draftContent={activeTab.draftContent}
-                  isDirty={activeTab.isDirty}
-                  isSaving={activeTab.isSaving}
-                  externalModifiedWhileDirty={activeTab.externalModifiedWhileDirty}
-                  error={activeTab.error}
-                  onChangeContent={(content) => updateFileDraft(activeTab.id, content)}
-                  onSave={() => void saveFileTab(activeTab.id)}
-                  onRevert={() => revertFileDraft(activeTab.id)}
-                />
-              ) : (
-                <DiffViewer
-                  loading={activeTab.loading}
-                  diffResult={activeTab.diffResult}
-                  error={activeTab.error}
-                />
-              )}
+              <ChatWorkspacePanel
+                project={activeProject}
+                thread={projectThread}
+                environments={projectEnvironments}
+                isLoading={isChatLoading}
+                isSubmitting={isChatSubmitting}
+                error={chatError}
+                onClearError={clearChatError}
+                onSubmitPrompt={(promptText, provider) =>
+                  submitPrompt(activeProject.id, promptText, provider)
+                }
+                onClearThread={() => clearThread(activeProject.id)}
+                onOpenDevTerminals={() => setBottomTerminalOpen(true)}
+              />
             </div>
           </section>
         </div>
