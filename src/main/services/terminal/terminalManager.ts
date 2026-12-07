@@ -15,11 +15,28 @@ import { mergeTerminalEnv } from '../../platform/envHelper';
 import { getCandidateDirectories } from '../../platform/executableResolver';
 import {
   buildPtyPlatformOptions,
+  isProcessAlive,
+  terminateProcessTree,
   terminatePtyHandle,
 } from '../../platform/processLifecycle';
 import { buildShellLaunchArgs } from '../../platform/shellDetector';
 import { AppLogger } from '../logging/logger';
 import type { PreferencesService } from '../persistence/preferencesService';
+
+export interface ProcessLifecycleOps {
+  isAlive: (pid: number) => boolean;
+  terminateTree: (pid: number, signal?: 'SIGTERM' | 'SIGKILL') => Promise<void>;
+}
+
+const DEFAULT_PROCESS_LIFECYCLE_OPS: ProcessLifecycleOps = {
+  isAlive: isProcessAlive,
+  terminateTree: (pid, signal) => terminateProcessTree(pid, signal),
+};
+
+const NOOP_PROCESS_LIFECYCLE_OPS: ProcessLifecycleOps = {
+  isAlive: () => false,
+  terminateTree: async () => {},
+};
 
 export interface PtyDisposable {
   dispose(): void;
@@ -90,13 +107,22 @@ function clampRows(value: number | undefined): number {
 export class TerminalManager {
   private readonly logger = new AppLogger('terminal:manager');
   private readonly sessions = new Map<string, ManagedTerminal>();
+  private readonly exitWaiters = new Map<string, Set<() => void>>();
+  private readonly processOps: ProcessLifecycleOps;
   private sequence = 0;
 
   constructor(
     private readonly preferencesService: PreferencesService,
     private readonly events: TerminalEventsSink,
     private readonly spawnPty: PtySpawnFn = defaultPtySpawn,
-  ) {}
+    processOps?: ProcessLifecycleOps,
+  ) {
+    this.processOps =
+      processOps ??
+      (spawnPty === defaultPtySpawn
+        ? DEFAULT_PROCESS_LIFECYCLE_OPS
+        : NOOP_PROCESS_LIFECYCLE_OPS);
+  }
 
   async create(request: CreateTerminalRequest): Promise<TerminalSession> {
     const preferences = await this.preferencesService.get();
@@ -263,13 +289,97 @@ export class TerminalManager {
   disposeAll(): void {
     for (const [terminalId, managed] of this.sessions.entries()) {
       this.cleanupManaged(managed, true);
+      this.resolveExitWaiters(terminalId);
       this.sessions.delete(terminalId);
     }
     this.logger.info('Disposed all terminal sessions');
   }
 
+  /**
+   * Asynchronously stops all active PTYs and child process trees, awaiting clean exit
+   * up to graceMs before escalating stubborn POSIX/Windows process trees to SIGKILL.
+   */
+  async disposeAllAsync(graceMs = 1500): Promise<void> {
+    const activeEntries = Array.from(this.sessions.entries());
+    if (activeEntries.length === 0) {
+      return;
+    }
+
+    const targets: Array<{ id: string; pid: number | null; exited: Promise<void> }> = [];
+
+    for (const [id, managed] of activeEntries) {
+      const pid = managed.session.pid;
+      const isRunning =
+        managed.session.status === 'running' || managed.session.status === 'starting';
+
+      const exited = isRunning
+        ? new Promise<void>((resolve) => {
+            const set = this.exitWaiters.get(id) ?? new Set();
+            set.add(resolve);
+            this.exitWaiters.set(id, set);
+          })
+        : Promise.resolve();
+
+      // Terminate handle first (keeping exit listener attached until race completes? No — trigger kill now)
+      if (isRunning) {
+        try {
+          terminatePtyHandle(managed.pty);
+          if (pid !== null) {
+            void this.processOps.terminateTree(pid, 'SIGTERM');
+          }
+        } catch (error) {
+          this.logger.warn('Failed initial SIGTERM on PTY', {
+            terminalId: id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      targets.push({ id, pid, exited });
+    }
+
+    const allExitedPromise = Promise.all(targets.map((t) => t.exited));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, graceMs);
+    });
+
+    await Promise.race([allExitedPromise, timeoutPromise]);
+    if (timer) {
+      clearTimeout(timer);
+    }
+
+    for (const target of targets) {
+      const managed = this.sessions.get(target.id);
+      if (target.pid !== null && this.processOps.isAlive(target.pid)) {
+        await this.processOps.terminateTree(target.pid, 'SIGKILL');
+      }
+      if (managed) {
+        this.cleanupManaged(managed, false);
+        this.sessions.delete(target.id);
+      }
+      this.resolveExitWaiters(target.id);
+    }
+
+    this.logger.info('Disposed all terminal sessions asynchronously', {
+      count: targets.length,
+    });
+  }
+
+  private resolveExitWaiters(terminalId: string): void {
+    const waiters = this.exitWaiters.get(terminalId);
+    if (!waiters) {
+      return;
+    }
+    this.exitWaiters.delete(terminalId);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
   private handlePtyExit(terminalId: string, exitCode: number, signal?: number): void {
     const managed = this.sessions.get(terminalId);
+    this.resolveExitWaiters(terminalId);
     if (!managed) {
       return;
     }

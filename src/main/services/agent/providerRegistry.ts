@@ -1,6 +1,6 @@
 import type { ProviderId, ProviderInfo } from '@shared/types';
 import { AntigravityAdapter } from './antigravityAdapter';
-import { GeminiCliAdapter } from './geminiAdapter';
+import { CodexAdapter } from './codexAdapter';
 import { OpenCodeAdapter } from './opencodeAdapter';
 import type { ProviderAdapter } from './providerAdapter';
 
@@ -16,7 +16,7 @@ export class ProviderRegistry {
   static createDefault(): ProviderRegistry {
     return new ProviderRegistry([
       new AntigravityAdapter(),
-      new GeminiCliAdapter(),
+      new CodexAdapter(),
       new OpenCodeAdapter(),
     ]);
   }

@@ -1,4 +1,4 @@
-export type CoreProviderId = 'antigravity' | 'gemini-cli' | 'opencode';
+export type CoreProviderId = 'antigravity' | 'codex' | 'opencode';
 
 /**
  * Extensible provider identifier. Core providers are first-class; additional

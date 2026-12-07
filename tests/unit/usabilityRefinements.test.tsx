@@ -91,23 +91,23 @@ const sampleProviders: ProviderInfo[] = [
     checkedAt: '2026-12-06T00:00:00.000Z',
   },
   {
-    providerId: 'gemini-cli',
-    displayName: 'Gemini CLI',
+    providerId: 'codex',
+    displayName: 'Codex CLI',
     installed: true,
-    version: '0.72.0',
-    executablePath: '/opt/homebrew/bin/gemini',
+    version: '0.42.0',
+    executablePath: '/opt/homebrew/bin/codex',
     capabilities: {
       supportsInteractivePty: true,
       supportsHeadlessJson: true,
-      supportsAcp: true,
+      supportsAcp: false,
       supportsAccountProfiles: true,
-      supportsAuthLoginCommand: false,
+      supportsAuthLoginCommand: true,
       supportsConversationDiscovery: false,
       supportsNativeResume: true,
       supportsCrossAccountResume: 'unknown',
       supportsMcpConfig: true,
       supportsModelSelection: true,
-      supportsAvailabilityReporting: false,
+      supportsAvailabilityReporting: true,
     },
     checkedAt: '2026-12-06T00:00:00.000Z',
   },
@@ -322,7 +322,7 @@ describe('Phase 3B Usability Refinements', () => {
         id: crypto.randomUUID(),
         title: `${req.providerId} ${sessions.length + 1}`,
         cwd: req.workingDirectory ?? '/Users/dev/demo-repo',
-        shell: req.providerId === 'gemini-cli' ? '/opt/homebrew/bin/gemini' : '/opt/homebrew/bin/agy',
+        shell: req.providerId === 'codex' ? '/opt/homebrew/bin/codex' : '/opt/homebrew/bin/agy',
         pid: 9000 + sessions.length,
         cols: 80,
         rows: 24,
@@ -598,12 +598,12 @@ describe('Phase 3B Usability Refinements', () => {
     });
     expect(sessions.some((s) => s.providerId === 'antigravity')).toBe(true);
 
-    // Switch to Gemini CLI tab -> create action launches Gemini CLI
-    fireEvent.click(screen.getByRole('tab', { name: /Gemini CLI/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'New Gemini CLI Terminal' }));
+    // Switch to Codex CLI tab -> create action launches Codex CLI
+    fireEvent.click(screen.getByRole('tab', { name: /Codex CLI/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'New Codex CLI Terminal' }));
     await waitFor(() => {
       expect(launchProviderSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ providerId: 'gemini-cli' }),
+        expect.objectContaining({ providerId: 'codex' }),
       );
     });
 

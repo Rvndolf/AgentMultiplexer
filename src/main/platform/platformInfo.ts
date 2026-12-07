@@ -32,6 +32,7 @@ export function getPlatformInfo(
     isWindows: platform === 'win32',
     isLinux: platform === 'linux',
     titleBarStyle: platform === 'darwin' ? 'hiddenInset' : 'default',
-    keepAliveOnWindowClose: platform === 'darwin',
+    // Cleanly exit when last window closes on macOS, Windows, and Linux to prevent orphaned processes.
+    keepAliveOnWindowClose: false,
   };
 }

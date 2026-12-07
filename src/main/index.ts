@@ -5,6 +5,7 @@ import { getPlatformInfo } from './platform/platformInfo';
 import { AccountManager } from './services/agent/accountManager';
 import { ConversationManager } from './services/agent/conversationManager';
 import { ProviderRegistry } from './services/agent/providerRegistry';
+import { ShutdownManager } from './services/lifecycle/shutdownManager';
 import { rootLogger } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
 import { ProjectFileService } from './services/project/projectFileService';
@@ -19,6 +20,34 @@ const logger = rootLogger.child('main');
 let mainWindow: BrowserWindow | null = null;
 let terminalManager: TerminalManager | null = null;
 let projectWatcherService: ProjectWatcherService | null = null;
+
+const shutdownManager = new ShutdownManager({
+  stopWatchers: () => {
+    projectWatcherService?.stop();
+  },
+  disposeTerminalsAsync: async () => {
+    if (terminalManager) {
+      await terminalManager.disposeAllAsync(1500);
+    }
+  },
+  exitApp: (exitCode) => {
+    app.exit(exitCode);
+  },
+});
+
+let signalHandlersInstalled = false;
+function installProcessSignalHandlers(): void {
+  if (signalHandlersInstalled) {
+    return;
+  }
+  signalHandlersInstalled = true;
+
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+    process.on(signal, () => {
+      void shutdownManager.shutdown(`signal:${signal}`, 0);
+    });
+  }
+}
 
 function sendToMainWindow<TPayload>(channel: string, payload: TPayload): void {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
@@ -95,6 +124,7 @@ async function bootstrap(): Promise<void> {
     mainWindow = null;
   });
 
+  installProcessSignalHandlers();
   logger.info('AgentMultiplexer main process initialized', { userDataPath });
 }
 
@@ -107,7 +137,7 @@ app.whenReady().then(() => {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!shutdownManager.isShuttingDown && BrowserWindow.getAllWindows().length === 0) {
       mainWindow = createMainWindow();
       mainWindow.on('closed', () => {
         mainWindow = null;
@@ -116,9 +146,18 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
-  projectWatcherService?.stop();
-  terminalManager?.disposeAll();
+app.on('before-quit', (event) => {
+  if (!shutdownManager.hasCompleted) {
+    event.preventDefault();
+    void shutdownManager.shutdown('before-quit', 0);
+  }
+});
+
+app.on('will-quit', (event) => {
+  if (!shutdownManager.hasCompleted) {
+    event.preventDefault();
+    void shutdownManager.shutdown('will-quit', 0);
+  }
 });
 
 app.on('window-all-closed', () => {

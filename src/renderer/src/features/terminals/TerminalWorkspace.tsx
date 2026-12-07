@@ -510,7 +510,7 @@ export function TerminalWorkspace({
             </div>
             <h2 className="mt-3 text-sm font-medium text-zinc-200">No active terminal sessions</h2>
             <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-500">
-              Launch multiple independent shells or provider CLIs (Antigravity, Gemini CLI,
+              Launch multiple independent shells or provider CLIs (Antigravity, Codex CLI,
               OpenCode) in grid or focused layouts. Minimized terminals continue running in the
               background.
             </p>

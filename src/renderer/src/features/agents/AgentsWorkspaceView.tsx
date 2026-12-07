@@ -47,8 +47,8 @@ function providerIsolationNote(providerId: ProviderId): string {
   switch (providerId) {
     case 'antigravity':
       return 'Antigravity interactive CLI uses its active CLI-managed login. Email/display labels are metadata only and do not switch interactive accounts; use CLI Login (`agy acp --login`) to sign in.';
-    case 'gemini-cli':
-      return 'Gemini CLI supports isolated profiles via GEMINI_CLI_HOME when configured with Isolated Profile Directory mode, or your default ~/.gemini login in CLI Managed mode.';
+    case 'codex':
+      return 'Codex CLI uses official `codex login` (ChatGPT OAuth or API key) and checks status via `codex login status`. Multi-account CODEX_HOME isolation is unverified until live testing; email labels do not switch accounts automatically.';
     case 'opencode':
       return 'OpenCode supports isolated profiles via XDG_DATA_HOME / XDG_CONFIG_HOME / XDG_STATE_HOME when configured with Isolated Profile Directory mode.';
     default:
@@ -373,7 +373,7 @@ export function AgentsWorkspaceView({
           <div className="space-y-2">
             {accounts.length === 0 ? (
               <div className="rounded-lg border border-white/[0.07] bg-[#11141b] p-6 text-center text-xs text-zinc-500">
-                No account profiles registered yet. Add your Antigravity, Gemini CLI, or OpenCode
+                No account profiles registered yet. Add your Antigravity, Codex CLI, or OpenCode
                 account profiles above to associate them with terminals and conversations.
               </div>
             ) : (
@@ -440,7 +440,7 @@ export function AgentsWorkspaceView({
                       onClick={() => void handleLaunchProvider(account.providerId, account.id)}
                       title={
                         account.authMode === 'cli-profile-dir' &&
-                        (account.providerId === 'opencode' || account.providerId === 'gemini-cli')
+                        account.providerId === 'opencode'
                           ? 'Launch CLI with isolated profile directory environment'
                           : 'Launch provider CLI using active CLI authentication'
                       }
@@ -448,7 +448,7 @@ export function AgentsWorkspaceView({
                     >
                       <Play className="h-3 w-3" />
                       {account.authMode === 'cli-profile-dir' &&
-                      (account.providerId === 'opencode' || account.providerId === 'gemini-cli')
+                      account.providerId === 'opencode'
                         ? 'Launch Isolated'
                         : 'Launch CLI'}
                     </button>

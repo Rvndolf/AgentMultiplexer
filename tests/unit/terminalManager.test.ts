@@ -174,4 +174,50 @@ describe('TerminalManager', () => {
       manager.create({ cwd: path.join(dir, 'missing-folder') }),
     ).rejects.toThrow(/Working directory does not exist/);
   });
+
+  it('disposeAllAsync awaits clean PTY exits and escalates stubborn processes to SIGKILL', async () => {
+    const dir = await createTempDir();
+    const prefsService = PreferencesService.createFromDirectory(dir);
+    await prefsService.update({ defaultWorkingDirectory: dir });
+
+    const ptys: FakePty[] = [];
+    const alivePids = new Set<number>([3001, 3002]);
+    const signals: Array<{ pid: number; signal?: string }> = [];
+
+    const manager = new TerminalManager(
+      prefsService,
+      { onData: vi.fn(), onExit: vi.fn(), onStatus: vi.fn() },
+      () => {
+        const handle = new FakePty(3001 + ptys.length);
+        ptys.push(handle);
+        return handle;
+      },
+      {
+        isAlive: (pid) => alivePids.has(pid),
+        terminateTree: async (pid, signal) => {
+          signals.push({ pid, signal });
+          if (signal === 'SIGKILL') {
+            alivePids.delete(pid);
+          }
+        },
+      },
+    );
+
+    await manager.create({ cwd: dir });
+    await manager.create({ cwd: dir });
+
+    // Simulate PTY 3001 exiting gracefully right away on SIGTERM, while PTY 3002 stalls
+    setTimeout(() => {
+      alivePids.delete(3001);
+      ptys[0]?.emitExit(0);
+    }, 10);
+
+    await manager.disposeAllAsync(60);
+
+    expect(manager.list()).toHaveLength(0);
+    expect(signals).toContainEqual({ pid: 3001, signal: 'SIGTERM' });
+    expect(signals).toContainEqual({ pid: 3002, signal: 'SIGTERM' });
+    expect(signals).toContainEqual({ pid: 3002, signal: 'SIGKILL' });
+    expect(signals).not.toContainEqual({ pid: 3001, signal: 'SIGKILL' });
+  });
 });

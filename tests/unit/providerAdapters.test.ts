@@ -5,7 +5,7 @@ import {
   AntigravityAdapter,
   parseAgyConversationsOutput,
 } from '@main/services/agent/antigravityAdapter';
-import { GeminiCliAdapter } from '@main/services/agent/geminiAdapter';
+import { CodexAdapter } from '@main/services/agent/codexAdapter';
 import {
   OpenCodeAdapter,
   parseOpenCodeSessionListJson,
@@ -139,55 +139,83 @@ describe('Phase 3B Provider Adapters & Registry', () => {
     expect(spec.envOverrides).toEqual({ XDG_DATA_HOME: '/tmp/oc-a/data' });
   });
 
-  it('detects Gemini CLI, parses version/launch/resume flags, and handles missing CLI gracefully', async () => {
-    const gemini = new GeminiCliAdapter();
+  it('detects Codex CLI cleanly, checks official auth status, builds resume/login specs, and handles missing CLI', async () => {
+    const codex = new CodexAdapter();
 
-    // Case 1: Installed Gemini CLI (matching local 0.72.0 CLI flags)
-    vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue('/opt/homebrew/bin/gemini');
-    vi.spyOn(executableResolver, 'runCliProbe').mockResolvedValue({
-      ok: true,
-      exitCode: 0,
-      stdout: '0.72.0',
-      stderr: '',
+    // Case 1: Missing Codex CLI -> clear Not Found
+    vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue(null);
+    const registry = ProviderRegistry.createDefault();
+    const missingInfos = await registry.detectAll();
+    expect(missingInfos.map((i) => i.providerId)).toEqual(['antigravity', 'codex', 'opencode']);
+
+    const missingInfo = await codex.detectCli();
+    expect(missingInfo.installed).toBe(false);
+    expect(missingInfo.errorMessage).toContain('Codex CLI');
+    expect(missingInfo.capabilities.supportsConversationDiscovery).toBe(false);
+    expect(missingInfo.capabilities.supportsCrossAccountResume).toBe('unknown');
+
+    // Case 2: Installed Codex CLI -> verified official capabilities & commands
+    vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue('/opt/homebrew/bin/codex');
+    vi.spyOn(executableResolver, 'runCliProbe').mockImplementation(async (_exe, args) => {
+      if (args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'codex-cli 0.42.0', stderr: '' };
+      }
+      if (args[0] === 'login' && args[1] === 'status') {
+        return { ok: true, exitCode: 0, stdout: 'Logged in using ChatGPT', stderr: '' };
+      }
+      return { ok: false, exitCode: 1, stdout: '', stderr: '' };
     });
 
-    const installedInfo = await gemini.detectCli();
+    const installedInfo = await codex.detectCli();
     expect(installedInfo).toMatchObject({
-      providerId: 'gemini-cli',
+      providerId: 'codex',
       installed: true,
-      version: '0.72.0',
-      executablePath: '/opt/homebrew/bin/gemini',
+      version: '0.42.0',
+      executablePath: '/opt/homebrew/bin/codex',
     });
+    expect(installedInfo.capabilities.supportsInteractivePty).toBe(true);
     expect(installedInfo.capabilities.supportsHeadlessJson).toBe(true);
-    expect(installedInfo.capabilities.supportsAcp).toBe(true);
     expect(installedInfo.capabilities.supportsNativeResume).toBe(true);
-    expect(installedInfo.capabilities.supportsMcpConfig).toBe(true);
-    expect(installedInfo.capabilities.supportsModelSelection).toBe(true);
+    expect(installedInfo.capabilities.supportsAvailabilityReporting).toBe(true);
+    expect(installedInfo.capabilities.supportsConversationDiscovery).toBe(false);
 
-    const launchSpec = await gemini.buildLaunchSpec({
-      workingDirectory: '/repo',
-      account: null,
-      accountEnvOverrides: {},
-      resumeNativeConversationId: 'latest',
-      initialPrompt: 'Summarize changes',
-    });
-    expect(launchSpec).toEqual({
-      executable: '/opt/homebrew/bin/gemini',
-      args: ['--resume', 'latest', '--prompt-interactive', 'Summarize changes'],
+    const acct: AccountProfile = {
+      id: 'codex-acct',
+      providerId: 'codex',
+      label: 'Codex Default',
+      identifierHint: null,
+      authMode: 'cli-managed',
+      profilePath: null,
+      envVarKeyRef: null,
+      availability: 'unknown',
+      availabilityDetail: null,
+      lastCheckedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const status = await codex.checkAccountStatus(acct, {});
+    expect(status.availability).toBe('available');
+
+    const loginSpec = await codex.buildLoginSpec('/repo', acct, {});
+    expect(loginSpec).toEqual({
+      executable: '/opt/homebrew/bin/codex',
+      args: ['login'],
       envOverrides: {},
       cwd: '/repo',
     });
 
-    // Case 2: Missing CLI reports Not Found cleanly across ProviderRegistry
-    vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue(null);
-
-    const registry = ProviderRegistry.createDefault();
-    const infos = await registry.detectAll();
-    expect(infos.map((i) => i.providerId)).toEqual(['antigravity', 'gemini-cli', 'opencode']);
-
-    const missingInfo = await gemini.detectCli();
-    expect(missingInfo.installed).toBe(false);
-    expect(missingInfo.errorMessage).toContain('not found');
-    expect(missingInfo.capabilities.supportsCrossAccountResume).toBe('unknown');
+    const launchSpec = await codex.buildLaunchSpec({
+      workingDirectory: '/repo',
+      account: acct,
+      accountEnvOverrides: {},
+      resumeNativeConversationId: 'sess_999',
+      initialPrompt: 'Inspect tests',
+    });
+    expect(launchSpec).toEqual({
+      executable: '/opt/homebrew/bin/codex',
+      args: ['resume', 'sess_999', 'Inspect tests'],
+      envOverrides: {},
+      cwd: '/repo',
+    });
   });
 });

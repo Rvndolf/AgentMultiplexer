@@ -32,11 +32,11 @@ describe('Phase 3B AccountManager & ConversationManager', () => {
       authMode: 'cli-profile-dir',
       profilePath: path.join(dir, 'opencode-a'),
     });
-    const geminiIsolated = await manager1.add({
-      providerId: 'gemini-cli',
-      label: 'Gemini Profile A',
-      authMode: 'cli-profile-dir',
-      profilePath: path.join(dir, 'gemini-a'),
+    const codexManaged = await manager1.add({
+      providerId: 'codex',
+      label: 'Codex Profile',
+      authMode: 'cli-managed',
+      profilePath: path.join(dir, 'codex-a'),
     });
 
     await manager1.updateAvailability(agyAccount.id, 'available', 'Verified via CLI');
@@ -47,9 +47,7 @@ describe('Phase 3B AccountManager & ConversationManager', () => {
       XDG_CONFIG_HOME: path.join(dir, 'opencode-a', 'config'),
       XDG_STATE_HOME: path.join(dir, 'opencode-a', 'state'),
     });
-    expect(manager1.buildProcessEnvOverrides(geminiIsolated)).toEqual({
-      GEMINI_CLI_HOME: path.join(dir, 'gemini-a'),
-    });
+    expect(manager1.buildProcessEnvOverrides(codexManaged)).toEqual({});
     expect(manager1.buildProcessEnvOverrides(agyAccount)).toEqual({});
     expect(process.env).toEqual(originalEnv);
 

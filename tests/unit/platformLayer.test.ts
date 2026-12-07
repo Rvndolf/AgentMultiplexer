@@ -35,7 +35,7 @@ describe('Phase 3B Cross-Platform Compatibility Layer', () => {
       isMac: true,
       isWindows: false,
       titleBarStyle: 'hiddenInset',
-      keepAliveOnWindowClose: true,
+      keepAliveOnWindowClose: false,
     });
 
     const win = getPlatformInfo('win32', 'x64');

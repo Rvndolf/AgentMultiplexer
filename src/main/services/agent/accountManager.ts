@@ -155,8 +155,9 @@ export class AccountManager {
   }
 
   /**
-   * Builds per-process environment overrides for CLIs that support isolated
-   * XDG or CLI_HOME directories. Never mutates global process.env.
+   * Builds per-process environment overrides for CLIs with verified isolated
+   * profile directory mechanisms (currently OpenCode XDG_* directories).
+   * Codex CODEX_HOME multi-account OAuth isolation is not assumed until live verification.
    */
   buildProcessEnvOverrides(account: AccountProfile | null): Record<string, string> {
     if (!account) {
@@ -168,11 +169,6 @@ export class AccountManager {
           XDG_DATA_HOME: path.join(account.profilePath, 'data'),
           XDG_CONFIG_HOME: path.join(account.profilePath, 'config'),
           XDG_STATE_HOME: path.join(account.profilePath, 'state'),
-        };
-      }
-      if (account.providerId === 'gemini-cli') {
-        return {
-          GEMINI_CLI_HOME: account.profilePath,
         };
       }
     }
