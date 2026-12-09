@@ -9,8 +9,10 @@ import type {
   GeneratedPlanTaskInput,
   OrchestratedTask,
   ProviderId,
+  TaskBlockedReasonKind,
   TaskEvaluationRecord,
   TaskExecutionLogEntry,
+  TaskFailureKind,
   WorkflowEvent,
   WorkflowEventType,
   WorkflowExecutionSettings,
@@ -564,6 +566,8 @@ export class WorkflowManager {
       executionRunId?: string | null;
       associatedTerminalId?: string | null;
       nativeSessionId?: string | null;
+      lastFailureKind?: TaskFailureKind | null;
+      blockedReasonKind?: TaskBlockedReasonKind | null;
     },
   ): Promise<WorkflowRecord> {
     const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
@@ -619,6 +623,14 @@ export class WorkflowManager {
       }
       if (options?.nativeSessionId !== undefined) {
         task.nativeSessionId = options.nativeSessionId;
+      }
+      if (options?.lastFailureKind !== undefined) {
+        task.lastFailureKind = options.lastFailureKind;
+      }
+      if (options?.blockedReasonKind !== undefined) {
+        task.blockedReasonKind = options.blockedReasonKind;
+      } else if (fromStatus === 'blocked' && toStatus !== 'blocked') {
+        task.blockedReasonKind = null;
       }
 
       this.appendEvent(
@@ -1006,6 +1018,7 @@ export class WorkflowManager {
     workflowId: string,
     taskId: string,
     reason: string,
+    options?: { failureKind?: TaskFailureKind | null },
   ): Promise<WorkflowRecord> {
     const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
       const task = wf.tasks.find((t) => t.id === taskId);
@@ -1019,6 +1032,13 @@ export class WorkflowManager {
       }
       task.retryCount += 1;
       task.error = null;
+      task.executionRunId = null;
+      task.nativeSessionId = null;
+      task.completedAt = null;
+      task.blockedReasonKind = null;
+      if (options?.failureKind !== undefined) {
+        task.lastFailureKind = options.failureKind;
+      }
       this.appendEvent(
         wf,
         'task_retry',
@@ -1028,6 +1048,72 @@ export class WorkflowManager {
       );
     });
     return workflow;
+  }
+
+  /**
+   * Atomically schedules a bounded evaluation-driven revision for a task in
+   * 'revision_required' state without altering approval gates or write permissions.
+   */
+  async scheduleTaskRevision(
+    workflowId: string,
+    taskId: string,
+    revisionFeedback: string,
+  ): Promise<{ workflow: WorkflowRecord; scheduled: boolean; nextStatus: WorkflowTaskStatus }> {
+    const { workflow, result } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      if (wf.status !== 'running' || task.status !== 'revision_required') {
+        return { scheduled: false, nextStatus: task.status };
+      }
+
+      const currentRevisions = task.revisionCount ?? 0;
+      const maxRevisions =
+        task.maxRevisions ?? wf.executionSettings.defaultMaxRevisions ?? 2;
+      if (currentRevisions >= maxRevisions) {
+        return { scheduled: false, nextStatus: task.status };
+      }
+
+      const nextRevision = currentRevisions + 1;
+      const depsCompleted = task.dependencies.every((depId) => {
+        const dep = wf.tasks.find((t) => t.id === depId);
+        return dep?.status === 'completed';
+      });
+      const nextStatus: WorkflowTaskStatus =
+        task.writeAccessRequired && task.requiresApproval
+          ? 'awaiting_approval'
+          : depsCompleted
+            ? 'ready'
+            : 'pending';
+
+      assertValidTaskTransition(task.id, task.status, nextStatus);
+
+      task.revisionCount = nextRevision;
+      task.revisionFeedback = revisionFeedback.slice(0, 4000);
+      task.error = null;
+      task.executionRunId = null;
+      task.nativeSessionId = null;
+      task.completedAt = null;
+      task.blockedReasonKind = null;
+      task.status = nextStatus;
+
+      this.appendEvent(
+        wf,
+        'task_revision_requested',
+        `Scheduled revision ${nextRevision}/${maxRevisions} for "${task.title}" -> ${nextStatus}.`,
+        task.id,
+        { revisionCount: nextRevision, maxRevisions, nextStatus },
+      );
+
+      return { scheduled: true, nextStatus };
+    });
+
+    return {
+      workflow,
+      scheduled: result.scheduled,
+      nextStatus: result.nextStatus,
+    };
   }
 
   async setFinalReport(

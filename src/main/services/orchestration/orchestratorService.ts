@@ -5,6 +5,7 @@ import type {
   OrchestratedTask,
   ProviderId,
   TaskEvaluationRecord,
+  TaskFailureKind,
   TaskPriority,
   WorkflowFinalReport,
   WorkflowRecord,
@@ -85,6 +86,55 @@ const SETTLED_TASK_STATUSES = new Set<WorkflowTaskStatus>([
   'blocked',
   'cancelled',
 ]);
+
+const PERMANENT_FAILURE_PATTERNS = [
+  /requires explicit approval/i,
+  /write access/i,
+  /write-capable task/i,
+  /not approved/i,
+  /approval required/i,
+  /headless write execution is disabled/i,
+  /unsupported_write/i,
+  /does not support headless/i,
+  /unsupported headless/i,
+  /account selection/i,
+  /unsupported account/i,
+  /account not found/i,
+  /not authenticated/i,
+  /not installed/i,
+  /executable not found/i,
+  /missing_credentials/i,
+  /invalid_credentials/i,
+  /\bunauthorized\b/i,
+  /\bforbidden\b/i,
+  /escapes project root/i,
+  /does not exist/i,
+  /not a directory/i,
+  /unsupported windows script/i,
+];
+
+/**
+ * Classifies an execution failure deterministically so permanent capability,
+ * approval, authentication, and security errors are never auto-retried.
+ */
+export function classifyExecutionFailure(params: {
+  status?: TaskDispatchOutcome['status'];
+  error?: string | null;
+  timedOut?: boolean;
+  aborted?: boolean;
+}): TaskFailureKind {
+  if ((params.aborted && !params.timedOut) || params.status === 'cancelled') {
+    return 'cancelled';
+  }
+  if (params.timedOut) {
+    return 'timeout';
+  }
+  const msg = params.error ?? '';
+  if (PERMANENT_FAILURE_PATTERNS.some((pattern) => pattern.test(msg))) {
+    return 'permanent';
+  }
+  return 'transient';
+}
 
 /**
  * Deterministic workflow scheduler and execution coordinator.
@@ -515,6 +565,7 @@ export class OrchestratorService {
       if (failedDep) {
         wf = await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'blocked', {
           reason: `Blocked because dependency "${failedDep}" did not complete.`,
+          blockedReasonKind: 'dependency',
         });
         madeCascadingProgress = true;
       }
@@ -677,7 +728,7 @@ export class OrchestratorService {
               workflowId,
               task.id,
               'blocked',
-              { reason: decision.reason },
+              { reason: decision.reason, blockedReasonKind: 'routing' },
             );
             madeCascadingProgress = true;
             continue;
@@ -949,6 +1000,7 @@ export class OrchestratorService {
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'failed', {
           error: `Task timed out after ${workflow.executionSettings.defaultTimeoutMs}ms`,
           reason: 'Task execution timed out.',
+          lastFailureKind: 'timeout',
           ...metadataOpts,
         });
         return;
@@ -960,6 +1012,7 @@ export class OrchestratorService {
         }
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'cancelled', {
           reason: outcome.error ?? 'Task cancelled during execution.',
+          lastFailureKind: 'cancelled',
           ...metadataOpts,
         });
         return;
@@ -985,13 +1038,19 @@ export class OrchestratorService {
 
       const latestAfterEval = await this.deps.workflowManager.getOrThrow(workflow.id);
       const evalTask = latestAfterEval.tasks.find((t) => t.id === task.id);
-      if (!evalTask || evalTask.status === 'cancelled') {
+      if (
+        !evalTask ||
+        evalTask.status !== 'evaluating' ||
+        timedOut ||
+        this.cancellingWorkflows.has(workflow.id)
+      ) {
         return;
       }
 
       if (controller.signal.aborted) {
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'cancelled', {
           reason: 'Task cancelled during evaluation.',
+          lastFailureKind: 'cancelled',
         });
         return;
       }
@@ -1004,6 +1063,87 @@ export class OrchestratorService {
         );
       }
 
+      if (finalVerdict.verdict === 'revision_required') {
+        const feedback =
+          finalVerdict.revisionFeedback ??
+          finalVerdict.evaluation?.revisionFeedback ??
+          finalVerdict.evaluation?.summary ??
+          finalVerdict.error ??
+          'Revision required by evaluation.';
+
+        await this.deps.workflowManager.transitionTaskStatus(
+          workflow.id,
+          task.id,
+          'revision_required',
+          {
+            revisionFeedback: feedback,
+            error: finalVerdict.error ?? null,
+            reason: 'Evaluation requested revision.',
+          },
+        );
+
+        const postRevisionCheck = await this.deps.workflowManager.getOrThrow(workflow.id);
+        if (
+          postRevisionCheck.status === 'running' &&
+          !this.cancellingWorkflows.has(workflow.id) &&
+          !controller.signal.aborted
+        ) {
+          const { scheduled } = await this.deps.workflowManager.scheduleTaskRevision(
+            workflow.id,
+            task.id,
+            feedback,
+          );
+          if (!scheduled) {
+            const latestRevTask = (
+              await this.deps.workflowManager.getOrThrow(workflow.id)
+            ).tasks.find((t) => t.id === task.id);
+            if (latestRevTask && latestRevTask.status === 'revision_required') {
+              const revCount = latestRevTask.revisionCount ?? 0;
+              const maxRev =
+                latestRevTask.maxRevisions ??
+                postRevisionCheck.executionSettings.defaultMaxRevisions ??
+                2;
+              await this.deps.workflowManager.transitionTaskStatus(
+                workflow.id,
+                task.id,
+                'failed',
+                {
+                  error: `Revision limit exhausted (${revCount}/${maxRev}): ${
+                    finalVerdict.evaluation?.summary ?? feedback
+                  }`.slice(0, 4000),
+                  reason: `Revision budget exhausted (${revCount}/${maxRev}).`,
+                  lastFailureKind: 'permanent',
+                },
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      if (finalVerdict.verdict === 'failed') {
+        const failureKind = classifyExecutionFailure({
+          status: outcome.status,
+          error: finalVerdict.error ?? outcome.error,
+          timedOut,
+          aborted: controller.signal.aborted,
+        });
+        await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'failed', {
+          error: finalVerdict.error ?? outcome.error ?? 'Task execution failed.',
+          reason: `Task settled as failed (${failureKind}).`,
+          lastFailureKind: failureKind,
+        });
+
+        await this.maybeAutoRetryTransientFailure(
+          workflow.id,
+          task.id,
+          failureKind,
+          finalVerdict.error ?? outcome.error ?? 'Transient execution failure',
+          controller.signal,
+        );
+        return;
+      }
+
       await this.deps.workflowManager.transitionTaskStatus(
         workflow.id,
         task.id,
@@ -1011,6 +1151,7 @@ export class OrchestratorService {
         {
           error: finalVerdict.error ?? null,
           reason: `Task settled as ${finalVerdict.verdict}.`,
+          ...(finalVerdict.verdict === 'blocked' ? { blockedReasonKind: 'evaluator' } : {}),
         },
       );
     } catch (error) {
@@ -1031,16 +1172,32 @@ export class OrchestratorService {
       if (controller.signal.aborted && !timedOut) {
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'cancelled', {
           reason: 'Task aborted.',
+          lastFailureKind: 'cancelled',
         });
       } else {
-        await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'failed', {
-          error: timedOut
-            ? `Task timed out after ${workflow.executionSettings.defaultTimeoutMs}ms`
-            : error instanceof Error
-              ? error.message
-              : String(error),
-          reason: timedOut ? 'Task execution timed out.' : 'Task execution threw an error.',
+        const errorMessage = timedOut
+          ? `Task timed out after ${workflow.executionSettings.defaultTimeoutMs}ms`
+          : error instanceof Error
+            ? error.message
+            : String(error);
+        const failureKind = classifyExecutionFailure({
+          status: 'failed',
+          error: errorMessage,
+          timedOut,
+          aborted: controller.signal.aborted,
         });
+        await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'failed', {
+          error: errorMessage,
+          reason: timedOut ? 'Task execution timed out.' : 'Task execution threw an error.',
+          lastFailureKind: failureKind,
+        });
+        await this.maybeAutoRetryTransientFailure(
+          workflow.id,
+          task.id,
+          failureKind,
+          errorMessage,
+          controller.signal,
+        );
       }
     } finally {
       clearTimeout(timeoutTimer);
@@ -1058,6 +1215,41 @@ export class OrchestratorService {
         this.scheduleSiblingProjectWakeup(workflow.projectId, workflow.id);
       }
     }
+  }
+
+  private async maybeAutoRetryTransientFailure(
+    workflowId: string,
+    taskId: string,
+    failureKind: TaskFailureKind,
+    reason: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (
+      failureKind !== 'transient' ||
+      signal.aborted ||
+      this.cancellingWorkflows.has(workflowId)
+    ) {
+      return;
+    }
+
+    const latest = await this.deps.workflowManager.getOrThrow(workflowId);
+    if (latest.status !== 'running' || latest.executionSettings.autoRetryTransientFailures !== true) {
+      return;
+    }
+    const task = latest.tasks.find((t) => t.id === taskId);
+    if (!task || task.status !== 'failed' || task.retryCount >= task.maxRetries) {
+      return;
+    }
+
+    await this.deps.workflowManager.incrementTaskRetry(workflowId, taskId, reason, {
+      failureKind,
+    });
+    const nextStatus: WorkflowTaskStatus =
+      task.writeAccessRequired && task.requiresApproval ? 'awaiting_approval' : 'ready';
+    await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, nextStatus, {
+      reason: `Auto-retry scheduled after transient failure: ${reason}`,
+      error: null,
+    });
   }
 
   private buildFinalReport(
