@@ -1,24 +1,27 @@
-# Phase 4 — Central Orchestration, Roles, Context Manager, Handoffs & Delegation
+# Phase 4 — Central Orchestration, Coordinator & Deterministic Task Execution
 
-**Status**: `NOT STARTED` *(Depends on Phase 3B approval)*
+**Status**: `IN PROGRESS (Milestones 1–2 Complete on feat/phase-4-orchestration)`
 
 ---
 
 ## 1. Objective
-Deliver **AgentMultiplexer's** collaborative multi-agent core: **Orchestrator Chat**, provider-independent **Agent Roles**, the first-class **Centralized Context Manager**, **Structured Context Handoffs**, and dependency-aware **Sequential & Parallel Delegation**.
+Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer while keeping LLM reasoning strictly separated from deterministic execution control:
+- **CoordinatorProvider / CoordinatorAgentService**: Reason about objectives, gather `.gitignore`-filtered secret-free project context, propose structured plans, and evaluate task reports.
+- **OrchestratorService / WorkflowManager / RoleRegistry / TaskRouter**: Deterministically validate DAGs, enforce FSM transitions, schedule tasks by priority/topology, enforce approval gates, and limit concurrency (including `maxConcurrentWriteTasks: 1` per project).
 
-## 2. Features to Implement
-- **4.1 Orchestrator Chat**: Natural-language command interface to plan requests, assign agents by provider/account/role, monitor progress, pause/cancel/reassign tasks, approve sensitive actions, and review handoffs—requiring completion evidence before marking tasks complete.
-- **4.2 Agent Roles & Specializations**: Configurable roles (`Builder`, `Researcher`, `Documentation Writer`, `Code Reviewer`, `Tester`, `Debugger`, `Architect`) decoupled from provider adapters.
-- **4.3 Centralized Context Manager**: Versioned, project-scoped store maintaining project instructions, objectives, implementation state, ADRs, constraints, active tasks, research findings, modified file refs, outstanding issues, handoffs, and outcomes from accessible sources only.
-- **4.4 Structured Context Handoffs**: Explicit `ContextHandoffPackage` records (`sourceAgent`, `destinationAgent`, `projectId`, `taskId`, `taskObjective`, `workCompleted`, `filesChanged`, `importantDecisions`, `researchFindings`, `outstandingIssues`, `instructionsForNextAgent`, `nativeSessionReferences`, `timestamp`) enabling cross-provider chains (e.g., `Antigravity -> Codex CLI -> OpenCode -> Antigravity`).
-- **4.5 Sequential & Parallel Delegation**: Dependency-aware execution with conflict prevention and user approval when concurrent tasks may edit overlapping files.
+## 2. Implemented Foundation (Milestones 1–2)
+- **Milestone 1 (Coordinator & Schemas)**:
+  - `src/shared/types/coordinator.ts`, `src/shared/types/orchestration.ts`
+  - `src/main/services/security/credentialVaultService.ts` (async Electron `safeStorage`, zero plaintext fallback)
+  - `src/main/services/coordinator/coordinatorProvider.ts`, `coordinatorProviderRegistry.ts`, `anthropicCoordinator.ts`, `coordinatorUsageService.ts`, `coordinatorAgentService.ts`
+  - `src/main/services/orchestration/orchestrationSchemas.ts`, `projectContextManager.ts`
+- **Milestone 2 (Deterministic Orchestration Engine)**:
+  - `src/main/services/orchestration/roleRegistry.ts` (6 built-in roles + custom role persistence)
+  - `src/main/services/orchestration/workflowManager.ts` (per-project serialized JSON persistence, workflow/task FSM guards, dependency & write-approval guards)
+  - `src/main/services/orchestration/taskRouter.ts` (capability-, auth-, role-preference-, and workload-aware deterministic routing)
+  - `src/main/services/orchestration/orchestratorService.ts` (topological scheduling, parallel read-only dispatch up to `maxConcurrency`, hard limit of 1 concurrent write-capable task per project, failure propagation, cancellation, timeouts, pause/resume, and `WorkflowFinalReport` generation)
 
-## 3. Acceptance Criteria
-1. Multi-agent requests generate editable workflow plans assigning independent provider/account/role workers.
-2. Context Manager persists versioned project context without copying private provider memory.
-3. Handoffs transfer concise, secret-free context packages across different providers.
-4. Sequential, parallel, and mixed workflows execute safely with honest completion/cancellation states.
-
-## 4. Detailed Design Reference
-See [Central Orchestration, Roles, Context Manager, and Handoffs](../architecture/orchestrator-architecture.md).
+## 3. Remaining Scope (Milestones 3–5)
+- **Milestone 3**: Provider headless execution specs & `ExecutionManager` (managed child processes; interactive Dev Terminals remain user-owned).
+- **Milestone 4**: Evidence-based `ResultEvaluator` & bounded `RecoveryService`.
+- **Milestone 5**: IPC handlers, preload bridge, Orchestration Workspace / Plan Review / Coordinator Settings UI, E2E integration tests, and packaging verification.
