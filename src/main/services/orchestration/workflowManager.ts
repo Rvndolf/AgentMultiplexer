@@ -90,8 +90,16 @@ export class WorkflowManager {
     return path.join(this.deps.storageDir, 'workflows');
   }
 
-  private getRepository(projectId: string): JsonStorageRepository<WorkflowRecord[]> {
+  private normalizeProjectKey(projectId: string): string {
     const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!safeId) {
+      throw new Error(`Invalid projectId: "${projectId}"`);
+    }
+    return safeId;
+  }
+
+  private getRepository(projectId: string): JsonStorageRepository<WorkflowRecord[]> {
+    const safeId = this.normalizeProjectKey(projectId);
     const existing = this.repos.get(safeId);
     if (existing) {
       return existing;
@@ -103,16 +111,17 @@ export class WorkflowManager {
   }
 
   private withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.projectLocks.get(projectId) ?? Promise.resolve();
+    const lockKey = this.normalizeProjectKey(projectId);
+    const previous = this.projectLocks.get(lockKey) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(fn);
     const tail = next.then(
       () => undefined,
       () => undefined,
     );
-    this.projectLocks.set(projectId, tail);
+    this.projectLocks.set(lockKey, tail);
     void tail.finally(() => {
-      if (this.projectLocks.get(projectId) === tail) {
-        this.projectLocks.delete(projectId);
+      if (this.projectLocks.get(lockKey) === tail) {
+        this.projectLocks.delete(lockKey);
       }
     });
     return next;
@@ -163,7 +172,9 @@ export class WorkflowManager {
         continue;
       }
       const safeProjectId = entry.slice(0, -'.json'.length);
-      const list = await this.getRepository(safeProjectId).load();
+      const list = await this.withProjectLock(safeProjectId, () =>
+        this.getRepository(safeProjectId).load(),
+      );
       for (const wf of list) {
         this.workflowProjectIndex.set(wf.id, wf.projectId);
         if (wf.id === workflowId) {
@@ -259,21 +270,25 @@ export class WorkflowManager {
   }
 
   async listByProject(projectId: string): Promise<WorkflowRecord[]> {
-    const list = await this.getRepository(projectId).load();
-    for (const wf of list) {
-      this.workflowProjectIndex.set(wf.id, wf.projectId);
-    }
-    return list.map((wf) => this.cloneWorkflow(wf));
+    return this.withProjectLock(projectId, async () => {
+      const list = await this.getRepository(projectId).load();
+      for (const wf of list) {
+        this.workflowProjectIndex.set(wf.id, wf.projectId);
+      }
+      return list.map((wf) => this.cloneWorkflow(wf));
+    });
   }
 
   async get(projectId: string, workflowId: string): Promise<WorkflowRecord | null> {
-    const list = await this.getRepository(projectId).load();
-    const found = list.find((w) => w.id === workflowId) ?? null;
-    if (found) {
-      this.workflowProjectIndex.set(found.id, found.projectId);
-      return this.cloneWorkflow(found);
-    }
-    return null;
+    return this.withProjectLock(projectId, async () => {
+      const list = await this.getRepository(projectId).load();
+      const found = list.find((w) => w.id === workflowId) ?? null;
+      if (found) {
+        this.workflowProjectIndex.set(found.id, found.projectId);
+        return this.cloneWorkflow(found);
+      }
+      return null;
+    });
   }
 
   async getById(workflowId: string): Promise<WorkflowRecord | null> {
@@ -387,16 +402,30 @@ export class WorkflowManager {
         throw new Error(`Cannot approve workflow in status "${wf.status}".`);
       }
 
+      if (options.approveAllWriteTasks === true && options.allowWriteActions !== true) {
+        throw new Error(
+          'Conflicting approval options: approveAllWriteTasks requires allowWriteActions: true.',
+        );
+      }
+
+      const taskIds = new Set(wf.tasks.map((t) => t.id));
+      const unknownWriteIds = (options.approveWriteTaskIds ?? []).filter((id) => !taskIds.has(id));
+      if (unknownWriteIds.length > 0) {
+        throw new Error(
+          `Unknown task ID(s) in approveWriteTaskIds: ${unknownWriteIds.join(', ')}`,
+        );
+      }
+
       const now = new Date().toISOString();
       wf.approvedAt = now;
       if (wf.status === 'draft') {
         wf.status = 'awaiting_approval';
       }
 
-      if (options.allowWriteActions === true) {
+      if (options.allowWriteActions !== undefined) {
         wf.executionSettings = {
           ...wf.executionSettings,
-          allowWriteActions: true,
+          allowWriteActions: options.allowWriteActions,
           maxConcurrentWriteTasks: 1,
         };
       }
@@ -415,12 +444,16 @@ export class WorkflowManager {
         }
       }
 
+      const approvalScope = approveAllWrites
+        ? 'all write tasks approved'
+        : explicitWriteIds.size > 0
+          ? `per-task write approval (${Array.from(explicitWriteIds).join(', ')})`
+          : 'read-only / per-task write gating';
+
       this.appendEvent(
         wf,
         'workflow_approved',
-        `Workflow approved${options.approvedBy ? ` by ${options.approvedBy}` : ''}${
-          options.allowWriteActions ? ' (write actions permitted)' : ' (read-only / per-task write approval)'
-        }.`,
+        `Workflow approved${options.approvedBy ? ` by ${options.approvedBy}` : ''} (${approvalScope}).`,
       );
     });
     return workflow;
@@ -428,19 +461,21 @@ export class WorkflowManager {
 
   async approveTask(workflowId: string, taskId: string): Promise<WorkflowRecord> {
     const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      if (wf.status === 'completed' || wf.status === 'failed' || wf.status === 'cancelled') {
+        throw new Error(
+          `Cannot approve task "${taskId}" on terminal workflow in status "${wf.status}".`,
+        );
+      }
+
       const task = wf.tasks.find((t) => t.id === taskId);
       if (!task) {
         throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
       }
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+        throw new Error(`Cannot approve task "${taskId}" in terminal status "${task.status}".`);
+      }
 
       task.requiresApproval = false;
-      if (task.writeAccessRequired) {
-        wf.executionSettings = {
-          ...wf.executionSettings,
-          allowWriteActions: true,
-          maxConcurrentWriteTasks: 1,
-        };
-      }
 
       const depsCompleted = task.dependencies.every((depId) => {
         const dep = wf.tasks.find((t) => t.id === depId);
@@ -590,9 +625,15 @@ export class WorkflowManager {
     },
   ): Promise<WorkflowRecord> {
     const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      if (wf.status === 'completed' || wf.status === 'cancelled') {
+        throw new Error(`Cannot assign task "${taskId}" on terminal workflow in status "${wf.status}".`);
+      }
       const task = wf.tasks.find((t) => t.id === taskId);
       if (!task) {
         throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled') {
+        throw new Error(`Cannot assign task "${taskId}" in terminal status "${task.status}".`);
       }
       task.assignedProviderId = assignment.providerId;
       task.assignedAccountId = assignment.accountId;
@@ -606,6 +647,251 @@ export class WorkflowManager {
       );
     });
     return workflow;
+  }
+
+  /**
+   * Atomically transitions an eligible workflow into 'running', or returns the
+   * current record idempotently if it is already running.
+   */
+  async ensureWorkflowRunning(
+    workflowId: string,
+    options: {
+      allowedFromStatuses: readonly WorkflowStatus[];
+      messageForStatus: (fromStatus: WorkflowStatus) => string;
+      requireApproved?: boolean;
+    },
+  ): Promise<{ workflow: WorkflowRecord; transitioned: boolean }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      if (existing.status === 'running') {
+        return { workflow: this.cloneWorkflow(existing), transitioned: false };
+      }
+
+      if (
+        options.requireApproved &&
+        existing.executionSettings.requireApprovalBeforeRun &&
+        !existing.approvedAt
+      ) {
+        throw new Error(
+          `Workflow "${existing.title}" requires explicit user approval before execution.`,
+        );
+      }
+
+      if (
+        !options.allowedFromStatuses.includes(existing.status) ||
+        !VALID_WORKFLOW_TRANSITIONS[existing.status].includes('running')
+      ) {
+        throw new InvalidWorkflowTransitionError(existing.id, existing.status, 'running');
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const fromStatus = draft.status;
+      draft.status = 'running';
+      draft.updatedAt = new Date().toISOString();
+      this.appendEvent(
+        draft,
+        fromStatus === 'paused' ? 'workflow_resumed' : 'workflow_started',
+        options.messageForStatus(fromStatus),
+      );
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, transitioned: true };
+    });
+  }
+
+  /**
+   * Atomically cancels all non-terminal tasks, builds the final report, and
+   * transitions the workflow to 'cancelled' under a single project lock.
+   */
+  async cancelWorkflow(
+    workflowId: string,
+    reason: string,
+    buildFinalReport: (workflow: WorkflowRecord) => WorkflowFinalReport,
+  ): Promise<{ workflow: WorkflowRecord; transitioned: boolean }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      if (existing.status === 'completed' || existing.status === 'cancelled') {
+        return { workflow: this.cloneWorkflow(existing), transitioned: false };
+      }
+
+      if (!VALID_WORKFLOW_TRANSITIONS[existing.status].includes('cancelled')) {
+        throw new InvalidWorkflowTransitionError(existing.id, existing.status, 'cancelled');
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const now = new Date().toISOString();
+      for (const task of draft.tasks) {
+        if (
+          task.status !== 'completed' &&
+          task.status !== 'failed' &&
+          task.status !== 'cancelled'
+        ) {
+          assertValidTaskTransition(task.id, task.status, 'cancelled');
+          const fromStatus = task.status;
+          task.status = 'cancelled';
+          task.completedAt = now;
+          this.appendEvent(draft, 'task_transition', reason, task.id, {
+            from: fromStatus,
+            to: 'cancelled',
+          });
+        }
+      }
+
+      draft.finalReport = workflowFinalReportSchema.parse(
+        buildFinalReport(this.cloneWorkflow(draft)),
+      ) as WorkflowFinalReport;
+      draft.status = 'cancelled';
+      draft.completedAt = now;
+      draft.updatedAt = now;
+      this.appendEvent(draft, 'workflow_cancelled', reason);
+
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, transitioned: true };
+    });
+  }
+
+  /**
+   * Atomically cancels a single task if it is not already in a terminal state.
+   */
+  async cancelTask(
+    workflowId: string,
+    taskId: string,
+    reason: string,
+  ): Promise<{ workflow: WorkflowRecord; cancelled: boolean }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      const existingTask = existing.tasks.find((t) => t.id === taskId);
+      if (!existingTask) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      if (
+        existingTask.status === 'completed' ||
+        existingTask.status === 'failed' ||
+        existingTask.status === 'cancelled'
+      ) {
+        return { workflow: this.cloneWorkflow(existing), cancelled: false };
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const task = draft.tasks.find((t) => t.id === taskId)!;
+      assertValidTaskTransition(task.id, task.status, 'cancelled');
+      const fromStatus = task.status;
+      const now = new Date().toISOString();
+      task.status = 'cancelled';
+      task.completedAt = now;
+      draft.updatedAt = now;
+      this.appendEvent(draft, 'task_transition', reason, task.id, {
+        from: fromStatus,
+        to: 'cancelled',
+      });
+
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, cancelled: true };
+    });
+  }
+
+  /**
+   * Atomically settles a running workflow into 'completed' or 'failed' with its final report.
+   */
+  async settleWorkflow(
+    workflowId: string,
+    terminalStatus: 'completed' | 'failed',
+    buildFinalReport: (workflow: WorkflowRecord) => WorkflowFinalReport,
+  ): Promise<{ workflow: WorkflowRecord; settled: boolean }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      if (existing.status !== 'running') {
+        return { workflow: this.cloneWorkflow(existing), settled: false };
+      }
+
+      if (!VALID_WORKFLOW_TRANSITIONS[existing.status].includes(terminalStatus)) {
+        throw new InvalidWorkflowTransitionError(existing.id, existing.status, terminalStatus);
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const now = new Date().toISOString();
+      draft.finalReport = workflowFinalReportSchema.parse(
+        buildFinalReport(this.cloneWorkflow(draft)),
+      ) as WorkflowFinalReport;
+      draft.status = terminalStatus;
+      draft.completedAt = now;
+      draft.updatedAt = now;
+      this.appendEvent(
+        draft,
+        terminalStatus === 'completed' ? 'workflow_completed' : 'workflow_failed',
+        draft.finalReport.summary,
+      );
+
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, settled: true };
+    });
   }
 
   async appendTaskLog(

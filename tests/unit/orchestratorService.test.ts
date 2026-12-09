@@ -46,6 +46,7 @@ afterEach(async () => {
 async function createTestHarness(options?: {
   slotsOverride?: (projectId: string, repoDir: string) => AgentEnvironmentSlot[];
   dispatcher?: TaskDispatcher;
+  onWorkflowSettled?: (workflow: import('@shared/types').WorkflowRecord) => void;
 }) {
   const dir = await makeTempDir();
   const repoDir = path.join(dir, 'repo');
@@ -144,9 +145,19 @@ async function createTestHarness(options?: {
     agentEnvironmentManager: fakeEnvManager,
     providerRegistry,
     dispatcher: options?.dispatcher,
+    onWorkflowSettled: options?.onWorkflowSettled,
   });
 
-  return { dir, project, workflowManager, roleRegistry, orchestrator };
+  return {
+    dir,
+    project,
+    workflowManager,
+    roleRegistry,
+    orchestrator,
+    workspaceService,
+    fakeEnvManager,
+    defaultSlots,
+  };
 }
 
 function makeTask(
@@ -551,5 +562,542 @@ describe('OrchestratorService', () => {
     expect(unroutableDispatch).not.toHaveBeenCalled();
     expect(blockedDone.status).toBe('failed');
     expect(blockedDone.tasks[0]?.status).toBe('blocked');
+  });
+
+  // --- Hardening Regression Tests ---
+
+  it('Fix A: wakes waiting sibling workflow on same project when write reservation is released early without disrupting other projects', async () => {
+    const dispatched: string[] = [];
+    const { dir, project, workflowManager, orchestrator, workspaceService, fakeEnvManager, defaultSlots } =
+      await createTestHarness({
+        dispatcher: {
+          dispatch: async (ctx) => {
+            dispatched.push(`${ctx.workflow.title}:${ctx.task.id}`);
+            return { status: 'completed' };
+          },
+        },
+      });
+
+    // Create a second independent project to verify cross-project isolation
+    const otherRepoDir = path.join(dir, 'other-repo');
+    await fs.mkdir(otherRepoDir, { recursive: true });
+    await fs.writeFile(path.join(otherRepoDir, 'package.json'), '{"name":"other"}\n', 'utf8');
+    const otherProject = await workspaceService.add({ rootPath: otherRepoDir, name: 'OtherRepo' });
+
+    const envGate = createDeferred<AgentEnvironmentSlot[]>();
+    let envCalls = 0;
+    (fakeEnvManager.ensureProjectEnvironments as ReturnType<typeof vi.fn>).mockImplementation(
+      async (proj: { id: string }) => {
+        envCalls += 1;
+        if (proj.id === project.id && envCalls === 1) {
+          return envGate.promise;
+        }
+        return defaultSlots;
+      },
+    );
+
+    const wfA = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'WF-A',
+      objective: 'Write task fails environment setup',
+      tasks: [makeTask('wA', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    const wfB = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'WF-B',
+      objective: 'Waiting write task on same project',
+      tasks: [makeTask('wB', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    const wfOther = await workflowManager.createManual({
+      projectId: otherProject.id,
+      title: 'WF-Other',
+      objective: 'Write task on different project',
+      tasks: [makeTask('wOther', { roleId: 'developer', writeAccessRequired: true })],
+    });
+
+    await workflowManager.approveWorkflow(wfA.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+    await workflowManager.approveWorkflow(wfB.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+    await workflowManager.approveWorkflow(wfOther.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+
+    // Start WF-A (acquires project write lock synchronously, then awaits envGate)
+    const startA = orchestrator.startWorkflow(wfA.id);
+    await vi.waitFor(() => expect(envCalls).toBe(1));
+
+    // Start WF-B on same project (must queue behind WF-A's write reservation)
+    await orchestrator.startWorkflow(wfB.id);
+    // Start WF-Other on different project (must run immediately without waiting for WF-A)
+    await orchestrator.startWorkflow(wfOther.id);
+    const doneOther = await orchestrator.waitForWorkflowCompletion(wfOther.id);
+    expect(doneOther.status).toBe('completed');
+    expect(dispatched).toEqual(['WF-Other:wOther']);
+
+    // Now fail WF-A's environment setup -> early lock release must wake WF-B
+    envGate.reject(new Error('Simulated environment failure'));
+    await startA;
+
+    const [doneA, doneB] = await Promise.all([
+      orchestrator.waitForWorkflowCompletion(wfA.id),
+      orchestrator.waitForWorkflowCompletion(wfB.id),
+    ]);
+    expect(doneA.status).toBe('failed');
+    expect(doneB.status).toBe('completed');
+    expect(dispatched).toEqual(['WF-Other:wOther', 'WF-B:wB']);
+
+    // Also verify early release when task becomes unroutable after acquiring write lock
+    const unroutableEnvGate = createDeferred<AgentEnvironmentSlot[]>();
+    let phase2Calls = 0;
+    (fakeEnvManager.ensureProjectEnvironments as ReturnType<typeof vi.fn>).mockImplementation(
+      async () => {
+        phase2Calls += 1;
+        if (phase2Calls === 1) {
+          return unroutableEnvGate.promise;
+        }
+        return defaultSlots;
+      },
+    );
+
+    const wfUnroutable = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'WF-Unroutable',
+      objective: 'Early release on unroutable',
+      tasks: [makeTask('wU', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    const wfWaiting = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'WF-Waiting',
+      objective: 'Woken after unroutable release',
+      tasks: [makeTask('wWait', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    await workflowManager.approveWorkflow(wfUnroutable.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+    await workflowManager.approveWorkflow(wfWaiting.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+
+    const startU = orchestrator.startWorkflow(wfUnroutable.id);
+    await vi.waitFor(() => expect(phase2Calls).toBe(1));
+    await orchestrator.startWorkflow(wfWaiting.id);
+
+    unroutableEnvGate.resolve([]); // No providers -> unroutable
+    await startU;
+
+    const [doneU, doneWait] = await Promise.all([
+      orchestrator.waitForWorkflowCompletion(wfUnroutable.id),
+      orchestrator.waitForWorkflowCompletion(wfWaiting.id),
+    ]);
+    expect(doneU.status).toBe('failed');
+    expect(doneU.tasks[0]?.status).toBe('blocked');
+    expect(doneWait.status).toBe('completed');
+    expect(dispatched).toContain('WF-Waiting:wWait');
+  });
+
+  it('Fix B: handles concurrent task completion during cancelWorkflow and idempotent start/resume/cancel', async () => {
+    const t1Started = createDeferred<void>();
+    const t1Gate = createDeferred<TaskDispatchOutcome>();
+    const t2Started = createDeferred<void>();
+    const t2Gate = createDeferred<TaskDispatchOutcome>();
+    const settledEvents: string[] = [];
+
+    const { project, workflowManager, orchestrator } = await createTestHarness({
+      onWorkflowSettled: (wf) => settledEvents.push(`${wf.id}:${wf.status}`),
+      dispatcher: {
+        dispatch: async (ctx) => {
+          if (ctx.task.id === 't1') {
+            t1Started.resolve();
+            return t1Gate.promise;
+          }
+          if (ctx.task.id === 't2') {
+            t2Started.resolve();
+            return t2Gate.promise;
+          }
+          return { status: 'completed' };
+        },
+      },
+    });
+
+    // 1. One task completes concurrently while another task is being cancelled
+    const wfRace = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Cancel Race',
+      objective: 'Complete t1 while cancelling t2',
+      executionSettings: { maxConcurrency: 2 },
+      tasks: [makeTask('t1'), makeTask('t2')],
+    });
+    await workflowManager.approveWorkflow(wfRace.id);
+    await orchestrator.startWorkflow(wfRace.id);
+    await Promise.all([t1Started.promise, t2Started.promise]);
+
+    const completionWaiter = orchestrator.waitForWorkflowCompletion(wfRace.id);
+    t1Gate.resolve({ status: 'completed' });
+    await vi.waitFor(async () => {
+      const mid = await workflowManager.getOrThrow(wfRace.id);
+      expect(mid.tasks.find((t) => t.id === 't1')?.status).toBe('completed');
+    });
+
+    // 2. Concurrent cancelWorkflow() calls
+    const [cancel1, cancel2] = await Promise.all([
+      orchestrator.cancelWorkflow(wfRace.id, 'User aborted'),
+      orchestrator.cancelWorkflow(wfRace.id, 'User aborted again'),
+    ]);
+    t2Gate.resolve({ status: 'cancelled' });
+
+    const waited = await completionWaiter;
+    expect(cancel1.status).toBe('cancelled');
+    expect(cancel2.status).toBe('cancelled');
+    expect(waited.status).toBe('cancelled');
+    expect(cancel1.tasks.find((t) => t.id === 't1')?.status).toBe('completed');
+    expect(cancel1.tasks.find((t) => t.id === 't2')?.status).toBe('cancelled');
+    expect(cancel1.finalReport?.completedTaskIds).toEqual(['t1']);
+    expect(settledEvents.filter((e) => e.startsWith(wfRace.id))).toHaveLength(1);
+
+    // 3. Concurrent startWorkflow() calls -> single dispatch & single workflow_started event
+    const dispatchCounts = new Map<string, number>();
+    const startHarness = await createTestHarness({
+      dispatcher: {
+        dispatch: async (ctx) => {
+          dispatchCounts.set(ctx.task.id, (dispatchCounts.get(ctx.task.id) ?? 0) + 1);
+          return { status: 'completed' };
+        },
+      },
+    });
+    const wfStart = await startHarness.workflowManager.createManual({
+      projectId: startHarness.project.id,
+      title: 'Concurrent Start',
+      objective: 'Idempotent startWorkflow',
+      tasks: [makeTask('s1')],
+    });
+    await startHarness.workflowManager.approveWorkflow(wfStart.id);
+    const [sRes1, sRes2] = await Promise.all([
+      startHarness.orchestrator.startWorkflow(wfStart.id),
+      startHarness.orchestrator.startWorkflow(wfStart.id),
+    ]);
+    const sDone = await startHarness.orchestrator.waitForWorkflowCompletion(wfStart.id);
+    expect(sRes1.id).toBe(wfStart.id);
+    expect(sRes2.id).toBe(wfStart.id);
+    expect(sDone.status).toBe('completed');
+    expect(dispatchCounts.get('s1')).toBe(1);
+    expect(sDone.history.filter((e) => e.type === 'workflow_started')).toHaveLength(1);
+    await expect(startHarness.orchestrator.startWorkflow(wfStart.id)).rejects.toThrow();
+
+    // 4. Concurrent resumeWorkflow() calls -> single dispatch & single workflow_resumed event
+    const p1Gate = createDeferred<TaskDispatchOutcome>();
+    const resumeCounts = new Map<string, number>();
+    const resumeHarness = await createTestHarness({
+      dispatcher: {
+        dispatch: async (ctx) => {
+          resumeCounts.set(ctx.task.id, (resumeCounts.get(ctx.task.id) ?? 0) + 1);
+          if (ctx.task.id === 'p1') return p1Gate.promise;
+          return { status: 'completed' };
+        },
+      },
+    });
+    const wfResume = await resumeHarness.workflowManager.createManual({
+      projectId: resumeHarness.project.id,
+      title: 'Concurrent Resume',
+      objective: 'Idempotent resumeWorkflow',
+      tasks: [makeTask('p1'), makeTask('p2', { dependencies: ['p1'] })],
+    });
+    await resumeHarness.workflowManager.approveWorkflow(wfResume.id);
+    await expect(resumeHarness.orchestrator.resumeWorkflow(wfResume.id)).rejects.toThrow();
+
+    await resumeHarness.orchestrator.startWorkflow(wfResume.id);
+    await resumeHarness.orchestrator.pauseWorkflow(wfResume.id);
+    p1Gate.resolve({ status: 'completed' });
+    await vi.waitFor(async () => {
+      const mid = await resumeHarness.workflowManager.getOrThrow(wfResume.id);
+      expect(mid.tasks[0]?.status).toBe('completed');
+    });
+
+    await Promise.all([
+      resumeHarness.orchestrator.resumeWorkflow(wfResume.id),
+      resumeHarness.orchestrator.resumeWorkflow(wfResume.id),
+    ]);
+    const rDone = await resumeHarness.orchestrator.waitForWorkflowCompletion(wfResume.id);
+    expect(rDone.status).toBe('completed');
+    expect(resumeCounts.get('p2')).toBe(1);
+    expect(rDone.history.filter((e) => e.type === 'workflow_resumed')).toHaveLength(1);
+    await expect(resumeHarness.orchestrator.resumeWorkflow(wfResume.id)).rejects.toThrow();
+
+    // 5. Cancellation while dispatch setup is awaiting ensureProjectEnvironments()
+    const setupEnvGate = createDeferred<AgentEnvironmentSlot[]>();
+    const setupDispatch = vi.fn(async () => ({ status: 'completed' as const }));
+    const setupHarness = await createTestHarness({ dispatcher: { dispatch: setupDispatch } });
+    (setupHarness.fakeEnvManager.ensureProjectEnvironments as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => setupEnvGate.promise,
+    );
+
+    const wfSetupCancel = await setupHarness.workflowManager.createManual({
+      projectId: setupHarness.project.id,
+      title: 'Cancel During Setup',
+      objective: 'Cancel while awaiting env setup',
+      tasks: [makeTask('setup-w', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    const wfSibling = await setupHarness.workflowManager.createManual({
+      projectId: setupHarness.project.id,
+      title: 'Sibling After Setup Cancel',
+      objective: 'Verify write lock released on setup cancel',
+      tasks: [makeTask('sib-w', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    await setupHarness.workflowManager.approveWorkflow(wfSetupCancel.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+    await setupHarness.workflowManager.approveWorkflow(wfSibling.id, {
+      allowWriteActions: true,
+      approveAllWriteTasks: true,
+    });
+
+    const startSetup = setupHarness.orchestrator.startWorkflow(wfSetupCancel.id);
+    await vi.waitFor(() =>
+      expect(setupHarness.fakeEnvManager.ensureProjectEnvironments).toHaveBeenCalledTimes(1),
+    );
+    await setupHarness.orchestrator.startWorkflow(wfSibling.id);
+
+    const cancelDuringSetup = setupHarness.orchestrator.cancelWorkflow(
+      wfSetupCancel.id,
+      'Cancelled during setup',
+    );
+    setupEnvGate.resolve(setupHarness.defaultSlots);
+    const [cancelledSetup] = await Promise.all([cancelDuringSetup, startSetup]);
+
+    expect(cancelledSetup.status).toBe('cancelled');
+    expect(cancelledSetup.tasks[0]?.status).toBe('cancelled');
+    const siblingDone = await setupHarness.orchestrator.waitForWorkflowCompletion(wfSibling.id);
+    expect(siblingDone.status).toBe('completed');
+    expect(setupDispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('Fix C: avoids infinite scheduler spin for revision_required, orphaned, and non-schedulable tasks while preserving normal completion', async () => {
+    const { project, workflowManager, orchestrator } = await createTestHarness({
+      dispatcher: { dispatch: async () => ({ status: 'completed' }) },
+    });
+    const getOrThrowSpy = vi.spyOn(workflowManager, 'getOrThrow');
+
+    // 1. Downstream pending task with upstream revision_required task
+    const wfRev = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Revision Required',
+      objective: 'Stop cleanly on revision_required',
+      tasks: [makeTask('rev-1'), makeTask('rev-2', { dependencies: ['rev-1'] })],
+    });
+    await workflowManager.approveWorkflow(wfRev.id);
+    await workflowManager.transitionWorkflowStatus(wfRev.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfRev.id, 'rev-1', 'ready');
+    await workflowManager.transitionTaskStatus(wfRev.id, 'rev-1', 'assigned');
+    await workflowManager.transitionTaskStatus(wfRev.id, 'rev-1', 'running');
+    await workflowManager.transitionTaskStatus(wfRev.id, 'rev-1', 'evaluating');
+    await workflowManager.transitionTaskStatus(wfRev.id, 'rev-1', 'revision_required');
+
+    getOrThrowSpy.mockClear();
+    const idleRev = orchestrator.waitForWorkflowIdle(wfRev.id);
+    await orchestrator.scheduleWorkflow(wfRev.id);
+    const settledIdleRev = await idleRev;
+    expect(settledIdleRev.status).toBe('running');
+    expect(settledIdleRev.tasks[1]?.status).toBe('pending');
+    expect(getOrThrowSpy.mock.calls.length).toBeLessThanOrEqual(5);
+
+    // 2. Orphaned assigned / running / evaluating tasks (no in-flight tracking)
+    for (const orphanStatus of ['assigned', 'running', 'evaluating'] as const) {
+      const wfOrphan = await workflowManager.createManual({
+        projectId: project.id,
+        title: `Orphan ${orphanStatus}`,
+        objective: 'Stop cleanly on orphaned task',
+        tasks: [makeTask('orph-1'), makeTask('orph-2', { dependencies: ['orph-1'] })],
+      });
+      await workflowManager.approveWorkflow(wfOrphan.id);
+      await workflowManager.transitionWorkflowStatus(wfOrphan.id, 'running', 'Start');
+      await workflowManager.transitionTaskStatus(wfOrphan.id, 'orph-1', 'ready');
+      await workflowManager.transitionTaskStatus(wfOrphan.id, 'orph-1', 'assigned');
+      if (orphanStatus === 'running' || orphanStatus === 'evaluating') {
+        await workflowManager.transitionTaskStatus(wfOrphan.id, 'orph-1', 'running');
+      }
+      if (orphanStatus === 'evaluating') {
+        await workflowManager.transitionTaskStatus(wfOrphan.id, 'orph-1', 'evaluating');
+      }
+
+      getOrThrowSpy.mockClear();
+      const idleOrphan = orchestrator.waitForWorkflowIdle(wfOrphan.id);
+      await orchestrator.scheduleWorkflow(wfOrphan.id);
+      const afterOrphan = await idleOrphan;
+      expect(afterOrphan.status).toBe('running');
+      expect(afterOrphan.tasks[0]?.status).toBe(orphanStatus);
+      expect(getOrThrowSpy.mock.calls.length).toBeLessThanOrEqual(5);
+    }
+
+    // 3. Workflow with no schedulable tasks (awaiting_approval / revision_required)
+    const wfNoSched = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'No Schedulable',
+      objective: 'No-op tick exits cleanly',
+      tasks: [makeTask('ns-1', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    await workflowManager.approveWorkflow(wfNoSched.id, { allowWriteActions: false });
+    await workflowManager.transitionWorkflowStatus(wfNoSched.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfNoSched.id, 'ns-1', 'awaiting_approval');
+
+    getOrThrowSpy.mockClear();
+    await orchestrator.scheduleWorkflow(wfNoSched.id);
+    expect(getOrThrowSpy.mock.calls.length).toBeLessThanOrEqual(5);
+
+    // 4. Normal scheduling after genuine task completion event
+    const wfNormal = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Normal Recovery After Revision',
+      objective: 'Downstream runs once upstream completes',
+      tasks: [makeTask('n1'), makeTask('n2', { dependencies: ['n1'] })],
+    });
+    await workflowManager.approveWorkflow(wfNormal.id);
+    await orchestrator.startWorkflow(wfNormal.id);
+    const doneNormal = await orchestrator.waitForWorkflowCompletion(wfNormal.id);
+    expect(doneNormal.status).toBe('completed');
+    expect(doneNormal.tasks.every((t) => t.status === 'completed')).toBe(true);
+  });
+
+  it('Fix D: enforces per-task write approval without contradiction or unapproved write dispatch', async () => {
+    const dispatched: Array<{ id: string; writeAccessApproved: boolean }> = [];
+    const { project, workflowManager, orchestrator } = await createTestHarness({
+      dispatcher: {
+        dispatch: async (ctx) => {
+          dispatched.push({ id: ctx.task.id, writeAccessApproved: ctx.writeAccessApproved });
+          return { status: 'completed' };
+        },
+      },
+    });
+
+    // Per-task approval for w1 while allowWriteActions: false; w2 remains gated
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Selective Write Approval',
+      objective: 'Run w1 immediately, gate w2 until approveAndContinueTask',
+      tasks: [
+        makeTask('w1', { roleId: 'developer', writeAccessRequired: true }),
+        makeTask('w2', { roleId: 'developer', writeAccessRequired: true, dependencies: ['w1'] }),
+      ],
+    });
+
+    await workflowManager.approveWorkflow(wf.id, {
+      allowWriteActions: false,
+      approveWriteTaskIds: ['w1'],
+    });
+    const idlePromise = orchestrator.waitForWorkflowIdle(wf.id);
+    await orchestrator.startWorkflow(wf.id);
+    const idleWf = await idlePromise;
+
+    expect(dispatched).toEqual([{ id: 'w1', writeAccessApproved: true }]);
+    expect(idleWf.tasks[1]?.status).toBe('awaiting_approval');
+
+    await orchestrator.approveAndContinueTask(wf.id, 'w2');
+    const done = await orchestrator.waitForWorkflowCompletion(wf.id);
+    expect(done.status).toBe('completed');
+    expect(dispatched).toEqual([
+      { id: 'w1', writeAccessApproved: true },
+      { id: 'w2', writeAccessApproved: true },
+    ]);
+
+    // allowWriteActions: true WITHOUT approveAllWriteTasks still gates unapproved write tasks
+    const dispatched2: string[] = [];
+    const h2 = await createTestHarness({
+      dispatcher: {
+        dispatch: async (ctx) => {
+          dispatched2.push(ctx.task.id);
+          return { status: 'completed' };
+        },
+      },
+    });
+    const wf2 = await h2.workflowManager.createManual({
+      projectId: h2.project.id,
+      title: 'No Bulk Write Bypass',
+      objective: 'Verify allowWriteActions alone does not bypass per-task approval',
+      tasks: [makeTask('w-gated', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    await h2.workflowManager.approveWorkflow(wf2.id, { allowWriteActions: true });
+    // Even if manually moved to ready, scheduler must demote to awaiting_approval and not dispatch
+    await h2.workflowManager.transitionTaskStatus(wf2.id, 'w-gated', 'ready');
+
+    const idle2 = h2.orchestrator.waitForWorkflowIdle(wf2.id);
+    await h2.orchestrator.startWorkflow(wf2.id);
+    const paused2 = await idle2;
+    expect(dispatched2).toEqual([]);
+    expect(paused2.tasks[0]?.status).toBe('awaiting_approval');
+  });
+
+  it('Fix E: waitForWorkflowCompletion handles registration race, terminal workflows, unknown IDs, and multiple waiters', async () => {
+    const { project, workflowManager, orchestrator } = await createTestHarness({
+      dispatcher: { dispatch: async () => ({ status: 'completed' }) },
+    });
+
+    // 1. Unknown workflow ID rejects cleanly without unhandled promise rejection
+    await expect(orchestrator.waitForWorkflowCompletion('unknown-workflow-id')).rejects.toThrow(
+      /not found/i,
+    );
+
+    // 2. Completion-registration race: workflow finishes while initial getOrThrow is in flight
+    const wfRace = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Completion Waiter Race',
+      objective: 'Verify pre-registered waiter catches completion during initial read',
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wfRace.id);
+    await workflowManager.transitionWorkflowStatus(wfRace.id, 'running', 'Start');
+
+    const staleRunningSnapshot = await workflowManager.getOrThrow(wfRace.id);
+    const readGate = createDeferred<typeof staleRunningSnapshot>();
+    const origGetOrThrow = workflowManager.getOrThrow.bind(workflowManager);
+    const spy = vi.spyOn(workflowManager, 'getOrThrow').mockImplementationOnce(() => readGate.promise);
+
+    const waiterPromise = orchestrator.waitForWorkflowCompletion(wfRace.id);
+    spy.mockRestore();
+
+    // Complete workflow while waiter's initial read is still pending
+    await orchestrator.scheduleWorkflow(wfRace.id);
+    await vi.waitFor(async () => {
+      const completedSnapshot = await origGetOrThrow(wfRace.id);
+      expect(completedSnapshot.status).toBe('completed');
+    });
+
+    // Now resolve the stale 'running' snapshot — waiter must already have resolved cleanly
+    readGate.resolve(staleRunningSnapshot);
+    const resolved = await waiterPromise;
+    expect(resolved.status).toBe('completed');
+
+    // 3. Already-terminal workflow resolves immediately
+    const immediate = await orchestrator.waitForWorkflowCompletion(wfRace.id);
+    expect(immediate.status).toBe('completed');
+
+    // 4. Multiple concurrent waiters resolve exactly once on normal completion and cancellation
+    const gate = createDeferred<TaskDispatchOutcome>();
+    const h2 = await createTestHarness({
+      dispatcher: { dispatch: async () => gate.promise },
+    });
+    const wfMulti = await h2.workflowManager.createManual({
+      projectId: h2.project.id,
+      title: 'Multi Waiter',
+      objective: 'Resolve all waiters once',
+      tasks: [makeTask('m1')],
+    });
+    await h2.workflowManager.approveWorkflow(wfMulti.id);
+    await h2.orchestrator.startWorkflow(wfMulti.id);
+
+    const w1 = h2.orchestrator.waitForWorkflowCompletion(wfMulti.id);
+    const w2 = h2.orchestrator.waitForWorkflowCompletion(wfMulti.id);
+    await h2.orchestrator.cancelWorkflow(wfMulti.id, 'Stop');
+    gate.resolve({ status: 'cancelled' });
+
+    const [r1, r2] = await Promise.all([w1, w2]);
+    expect(r1.status).toBe('cancelled');
+    expect(r2.status).toBe('cancelled');
   });
 });

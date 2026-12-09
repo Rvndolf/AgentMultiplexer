@@ -7,6 +7,7 @@ import type {
   TaskPriority,
   WorkflowFinalReport,
   WorkflowRecord,
+  WorkflowTaskStatus,
 } from '@shared/types';
 import type { AgentEnvironmentManager } from '../agent/agentEnvironmentManager';
 import type { ProviderRegistry } from '../agent/providerRegistry';
@@ -71,6 +72,12 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
 };
 
 const TERMINAL_OR_BLOCKING_DEPS = new Set(['failed', 'cancelled', 'blocked']);
+const SETTLED_TASK_STATUSES = new Set<WorkflowTaskStatus>([
+  'completed',
+  'failed',
+  'blocked',
+  'cancelled',
+]);
 
 /**
  * Deterministic workflow scheduler and execution coordinator.
@@ -86,8 +93,15 @@ export class OrchestratorService {
   private readonly taskControllers = new Map<string, AbortController>();
   private readonly taskTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly schedulingState = new Map<string, { running: boolean; rerun: boolean }>();
-  private readonly completionWaiters = new Map<string, Array<() => void>>();
-  private readonly idleWaiters = new Map<string, Array<() => void>>();
+  private readonly completionWaiters = new Map<
+    string,
+    Array<(workflow?: WorkflowRecord) => void>
+  >();
+  private readonly idleWaiters = new Map<string, Array<(workflow?: WorkflowRecord) => void>>();
+  private readonly pendingProjectWakeups = new Map<string, Set<string>>();
+  private readonly cancellingWorkflows = new Set<string>();
+  private readonly inFlightStarts = new Map<string, Promise<WorkflowRecord>>();
+  private readonly inFlightResumes = new Map<string, Promise<WorkflowRecord>>();
 
   private dispatcher: TaskDispatcher | null;
   private evaluator: TaskOutcomeEvaluator | null;
@@ -138,32 +152,39 @@ export class OrchestratorService {
       throw new Error('Cannot start workflow without a registered TaskDispatcher.');
     }
 
-    const workflow = await this.deps.workflowManager.getOrThrow(workflowId);
-    const dag = validateTaskDependencyGraph(workflow.tasks);
-    if (!dag.valid) {
-      throw new Error(`Workflow failed DAG validation: ${dag.errors.join('; ')}`);
+    const existingStart = this.inFlightStarts.get(workflowId);
+    if (existingStart) {
+      return existingStart;
     }
 
-    if (workflow.executionSettings.requireApprovalBeforeRun && !workflow.approvedAt) {
-      throw new Error(
-        `Workflow "${workflow.title}" requires explicit user approval before execution.`,
-      );
-    }
+    const startPromise = (async () => {
+      const workflow = await this.deps.workflowManager.getOrThrow(workflowId);
+      const dag = validateTaskDependencyGraph(workflow.tasks);
+      if (!dag.valid) {
+        throw new Error(`Workflow failed DAG validation: ${dag.errors.join('; ')}`);
+      }
 
-    let current = workflow;
-    if (workflow.status === 'awaiting_approval' || workflow.status === 'paused') {
-      current = await this.deps.workflowManager.transitionWorkflowStatus(
+      const { workflow: current } = await this.deps.workflowManager.ensureWorkflowRunning(
         workflowId,
-        'running',
-        workflow.status === 'paused' ? 'Workflow resumed.' : 'Workflow execution started.',
+        {
+          allowedFromStatuses: ['awaiting_approval', 'paused'],
+          requireApproved: true,
+          messageForStatus: (fromStatus) =>
+            fromStatus === 'paused' ? 'Workflow resumed.' : 'Workflow execution started.',
+        },
       );
-    } else if (workflow.status !== 'running') {
-      throw new Error(`Cannot start workflow in status "${workflow.status}".`);
-    }
 
-    this.activeWorkflowProjects.set(workflow.id, workflow.projectId);
-    await this.scheduleWorkflow(workflowId);
-    return this.deps.workflowManager.getOrThrow(workflowId);
+      if (!this.cancellingWorkflows.has(workflowId)) {
+        this.activeWorkflowProjects.set(current.id, current.projectId);
+        await this.scheduleWorkflow(workflowId);
+      }
+      return this.deps.workflowManager.getOrThrow(workflowId);
+    })().finally(() => {
+      this.inFlightStarts.delete(workflowId);
+    });
+
+    this.inFlightStarts.set(workflowId, startPromise);
+    return startPromise;
   }
 
   async approveAndContinueTask(workflowId: string, taskId: string): Promise<WorkflowRecord> {
@@ -187,22 +208,36 @@ export class OrchestratorService {
     if (!this.dispatcher) {
       throw new Error('Cannot resume workflow without a registered TaskDispatcher.');
     }
-    const wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (wf.status === 'running') {
-      await this.scheduleWorkflow(workflowId);
-      return this.deps.workflowManager.getOrThrow(workflowId);
+
+    const existingResume = this.inFlightResumes.get(workflowId);
+    if (existingResume) {
+      return existingResume;
     }
-    const resumed = await this.deps.workflowManager.transitionWorkflowStatus(
-      workflowId,
-      'running',
-      'Workflow resumed.',
-    );
-    this.activeWorkflowProjects.set(resumed.id, resumed.projectId);
-    await this.scheduleWorkflow(workflowId);
-    return this.deps.workflowManager.getOrThrow(workflowId);
+
+    const resumePromise = (async () => {
+      const { workflow: resumed } = await this.deps.workflowManager.ensureWorkflowRunning(
+        workflowId,
+        {
+          allowedFromStatuses: ['paused'],
+          requireApproved: true,
+          messageForStatus: () => 'Workflow resumed.',
+        },
+      );
+
+      if (!this.cancellingWorkflows.has(workflowId)) {
+        this.activeWorkflowProjects.set(resumed.id, resumed.projectId);
+        await this.scheduleWorkflow(workflowId);
+      }
+      return this.deps.workflowManager.getOrThrow(workflowId);
+    })().finally(() => {
+      this.inFlightResumes.delete(workflowId);
+    });
+
+    this.inFlightResumes.set(workflowId, resumePromise);
+    return resumePromise;
   }
 
-  async cancelWorkflow(workflowId: string, reason = 'Cancelled by user.'): Promise<WorkflowRecord> {
+  private abortWorkflowTasks(workflowId: string, reason: string): void {
     const prefix = `${workflowId}::`;
     for (const [key, controller] of this.taskControllers.entries()) {
       if (key.startsWith(prefix)) {
@@ -215,42 +250,31 @@ export class OrchestratorService {
         this.taskTimeouts.delete(key);
       }
     }
+  }
 
-    const wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    for (const task of wf.tasks) {
-      if (
-        task.status !== 'completed' &&
-        task.status !== 'failed' &&
-        task.status !== 'cancelled'
-      ) {
-        await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'cancelled', {
-          reason,
-        });
+  async cancelWorkflow(workflowId: string, reason = 'Cancelled by user.'): Promise<WorkflowRecord> {
+    this.cancellingWorkflows.add(workflowId);
+    try {
+      this.abortWorkflowTasks(workflowId, reason);
+
+      const { workflow: finalWorkflow, transitioned } =
+        await this.deps.workflowManager.cancelWorkflow(workflowId, reason, (wf) =>
+          this.buildFinalReport(wf, 'cancelled', reason),
+        );
+
+      // Abort any task controller registered while the project lock was awaited
+      this.abortWorkflowTasks(workflowId, reason);
+
+      this.activeWorkflowProjects.delete(workflowId);
+      this.resolveWaiters(this.idleWaiters, workflowId, finalWorkflow);
+      this.resolveWaiters(this.completionWaiters, workflowId, finalWorkflow);
+      if (transitioned) {
+        this.deps.onWorkflowSettled?.(finalWorkflow);
       }
+      return finalWorkflow;
+    } finally {
+      this.cancellingWorkflows.delete(workflowId);
     }
-
-    const refreshed = await this.deps.workflowManager.getOrThrow(workflowId);
-    const report = this.buildFinalReport(refreshed, 'cancelled', reason);
-    await this.deps.workflowManager.setFinalReport(workflowId, report);
-
-    let finalWorkflow = refreshed;
-    if (
-      refreshed.status !== 'completed' &&
-      refreshed.status !== 'failed' &&
-      refreshed.status !== 'cancelled'
-    ) {
-      finalWorkflow = await this.deps.workflowManager.transitionWorkflowStatus(
-        workflowId,
-        'cancelled',
-        reason,
-      );
-    }
-
-    this.activeWorkflowProjects.delete(workflowId);
-    this.resolveWaiters(this.idleWaiters, workflowId);
-    this.resolveWaiters(this.completionWaiters, workflowId);
-    this.deps.onWorkflowSettled?.(finalWorkflow);
-    return finalWorkflow;
   }
 
   async cancelTask(
@@ -259,30 +283,23 @@ export class OrchestratorService {
     reason = 'Task cancelled by user.',
   ): Promise<WorkflowRecord> {
     const key = this.taskKey(workflowId, taskId);
-    const controller = this.taskControllers.get(key);
-    if (controller) {
-      controller.abort(reason);
-    }
-    const timer = this.taskTimeouts.get(key);
-    if (timer) {
-      clearTimeout(timer);
-      this.taskTimeouts.delete(key);
-    }
+    const abortAndClear = (): void => {
+      const controller = this.taskControllers.get(key);
+      if (controller) {
+        controller.abort(reason);
+      }
+      const timer = this.taskTimeouts.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        this.taskTimeouts.delete(key);
+      }
+    };
 
-    const wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    const task = wf.tasks.find((t) => t.id === taskId);
-    if (
-      task &&
-      task.status !== 'completed' &&
-      task.status !== 'failed' &&
-      task.status !== 'cancelled'
-    ) {
-      await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, 'cancelled', {
-        reason,
-      });
-    }
+    abortAndClear();
+    const { workflow } = await this.deps.workflowManager.cancelTask(workflowId, taskId, reason);
+    abortAndClear();
 
-    if (wf.status === 'running') {
+    if (workflow.status === 'running') {
       await this.scheduleWorkflow(workflowId);
     }
     return this.deps.workflowManager.getOrThrow(workflowId);
@@ -308,29 +325,60 @@ export class OrchestratorService {
   }
 
   waitForWorkflowCompletion(workflowId: string): Promise<WorkflowRecord> {
-    return new Promise((resolve) => {
-      const check = async () => {
-        const wf = await this.deps.workflowManager.getOrThrow(workflowId);
-        if (wf.status === 'completed' || wf.status === 'failed' || wf.status === 'cancelled') {
-          resolve(wf);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+
+      const settleResolve = (workflow: WorkflowRecord): void => {
+        if (settled) return;
+        settled = true;
+        this.removeWaiter(this.completionWaiters, workflowId, waiter);
+        resolve(workflow);
+      };
+
+      const settleReject = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        this.removeWaiter(this.completionWaiters, workflowId, waiter);
+        reject(error);
+      };
+
+      const waiter = (workflow?: WorkflowRecord): void => {
+        if (workflow) {
+          settleResolve(workflow);
           return;
         }
-        const list = this.completionWaiters.get(workflowId) ?? [];
-        list.push(() => {
-          void this.deps.workflowManager.getOrThrow(workflowId).then(resolve);
-        });
-        this.completionWaiters.set(workflowId, list);
+        void this.deps.workflowManager.getOrThrow(workflowId).then(settleResolve, settleReject);
       };
-      void check();
+
+      // Register waiter synchronously before reading state so completion cannot be missed
+      const list = this.completionWaiters.get(workflowId) ?? [];
+      list.push(waiter);
+      this.completionWaiters.set(workflowId, list);
+
+      void this.deps.workflowManager.getOrThrow(workflowId).then((wf) => {
+        if (wf.status === 'completed' || wf.status === 'failed' || wf.status === 'cancelled') {
+          settleResolve(wf);
+        }
+      }, settleReject);
     });
   }
 
   waitForWorkflowIdle(workflowId: string): Promise<WorkflowRecord> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const waiter = (workflow?: WorkflowRecord): void => {
+        if (settled) return;
+        settled = true;
+        this.removeWaiter(this.idleWaiters, workflowId, waiter);
+        if (workflow) {
+          resolve(workflow);
+          return;
+        }
+        void this.deps.workflowManager.getOrThrow(workflowId).then(resolve, reject);
+      };
+
       const list = this.idleWaiters.get(workflowId) ?? [];
-      list.push(() => {
-        void this.deps.workflowManager.getOrThrow(workflowId).then(resolve);
-      });
+      list.push(waiter);
       this.idleWaiters.set(workflowId, list);
     });
   }
@@ -348,16 +396,41 @@ export class OrchestratorService {
     this.activeWriteTaskByProject.clear();
     this.activeProviderCounts.clear();
     this.activeWorkflowProjects.clear();
+    this.pendingProjectWakeups.clear();
+    this.cancellingWorkflows.clear();
+    this.inFlightStarts.clear();
+    this.inFlightResumes.clear();
   }
 
-  private resolveWaiters(map: Map<string, Array<() => void>>, workflowId: string): void {
+  private removeWaiter(
+    map: Map<string, Array<(workflow?: WorkflowRecord) => void>>,
+    workflowId: string,
+    waiter: (workflow?: WorkflowRecord) => void,
+  ): void {
+    const waiters = map.get(workflowId);
+    if (!waiters) {
+      return;
+    }
+    const next = waiters.filter((fn) => fn !== waiter);
+    if (next.length === 0) {
+      map.delete(workflowId);
+    } else {
+      map.set(workflowId, next);
+    }
+  }
+
+  private resolveWaiters(
+    map: Map<string, Array<(workflow?: WorkflowRecord) => void>>,
+    workflowId: string,
+    workflow?: WorkflowRecord,
+  ): void {
     const waiters = map.get(workflowId);
     if (!waiters || waiters.length === 0) {
       return;
     }
     map.delete(workflowId);
     for (const fn of waiters) {
-      fn();
+      fn(workflow);
     }
   }
 
@@ -383,7 +456,7 @@ export class OrchestratorService {
 
   private async runSchedulingTick(workflowId: string): Promise<void> {
     let wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (wf.status !== 'running') {
+    if (wf.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
       return;
     }
 
@@ -394,9 +467,12 @@ export class OrchestratorService {
     const topoIndex = new Map<string, number>();
     dag.topologicalOrder.forEach((id, index) => topoIndex.set(id, index));
 
-    // Step A: Propagate upstream failure/block/cancel to pending or awaiting_approval tasks
-    for (const task of wf.tasks) {
-      if (task.status !== 'pending' && task.status !== 'awaiting_approval') {
+    let madeCascadingProgress = false;
+
+    // Step A: Propagate upstream failure/block/cancel in topological order
+    for (const taskId of dag.topologicalOrder) {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task || (task.status !== 'pending' && task.status !== 'awaiting_approval')) {
         continue;
       }
       const failedDep = task.dependencies.find((depId) => {
@@ -407,11 +483,30 @@ export class OrchestratorService {
         wf = await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'blocked', {
           reason: `Blocked because dependency "${failedDep}" did not complete.`,
         });
+        madeCascadingProgress = true;
       }
     }
 
-    // Step B: Promote pending tasks whose dependencies are all completed
-    for (const task of wf.tasks) {
+    // Step B: Enforce approval gates & promote pending tasks whose dependencies are all completed
+    for (const taskId of dag.topologicalOrder) {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        continue;
+      }
+
+      if (task.status === 'ready' && task.writeAccessRequired && task.requiresApproval) {
+        wf = await this.deps.workflowManager.transitionTaskStatus(
+          workflowId,
+          task.id,
+          'awaiting_approval',
+          {
+            reason: `Write-capable task "${task.title}" requires explicit approval before execution.`,
+          },
+        );
+        madeCascadingProgress = true;
+        continue;
+      }
+
       if (task.status !== 'pending') {
         continue;
       }
@@ -423,9 +518,7 @@ export class OrchestratorService {
         continue;
       }
 
-      const needsWriteApproval =
-        task.writeAccessRequired &&
-        (task.requiresApproval || !wf.executionSettings.allowWriteActions);
+      const needsWriteApproval = task.writeAccessRequired && task.requiresApproval;
 
       if (needsWriteApproval) {
         wf = await this.deps.workflowManager.transitionTaskStatus(
@@ -441,11 +534,17 @@ export class OrchestratorService {
           reason: `All dependencies satisfied; task "${task.title}" is ready.`,
         });
       }
+      madeCascadingProgress = true;
     }
 
     // Step C: Sort runnable ready tasks deterministically
     const readyTasks = wf.tasks
-      .filter((t) => t.status === 'ready' && !this.inFlightTaskKeys.has(this.taskKey(workflowId, t.id)))
+      .filter(
+        (t) =>
+          t.status === 'ready' &&
+          !this.inFlightTaskKeys.has(this.taskKey(workflowId, t.id)) &&
+          !(t.writeAccessRequired && t.requiresApproval),
+      )
       .sort((a, b) => {
         const pDiff = PRIORITY_RANK[b.priority] - PRIORITY_RANK[a.priority];
         if (pDiff !== 0) return pDiff;
@@ -456,174 +555,318 @@ export class OrchestratorService {
 
     // Step D: Dispatch up to maxConcurrency while enforcing 1 concurrent write task per project
     let activeForWorkflow = this.countInFlightForWorkflow(workflowId);
-    const project = await this.deps.projectWorkspaceService.getProjectOrThrow(wf.projectId);
+    let releasedProjectWriteLock = false;
+    const tickProjectId = wf.projectId;
+    const project = await this.deps.projectWorkspaceService.getProjectOrThrow(tickProjectId);
 
-    for (const task of readyTasks) {
-      if (activeForWorkflow >= wf.executionSettings.maxConcurrency) {
-        break;
-      }
-
-      const key = this.taskKey(workflowId, task.id);
-      if (this.inFlightTaskKeys.has(key)) {
-        continue;
-      }
-
-      if (task.writeAccessRequired && this.activeWriteTaskByProject.has(wf.projectId)) {
-        continue;
-      }
-
-      // Reserve slots synchronously before any await to prevent race conditions
-      this.inFlightTaskKeys.add(key);
-      if (task.writeAccessRequired) {
-        this.activeWriteTaskByProject.set(wf.projectId, key);
-      }
-      activeForWorkflow += 1;
-
-      let assignedProvider: ProviderId | null = null;
-      try {
-        const latestWf = await this.deps.workflowManager.getOrThrow(workflowId);
-        if (latestWf.status !== 'running') {
-          this.releaseTaskReservations(key, wf.projectId, null);
-          activeForWorkflow -= 1;
+    try {
+      for (const task of readyTasks) {
+        if (this.cancellingWorkflows.has(workflowId)) {
+          break;
+        }
+        if (activeForWorkflow >= wf.executionSettings.maxConcurrency) {
           break;
         }
 
-        const role = this.deps.roleRegistry.getOrThrow(task.roleId);
-        const slots = await this.deps.agentEnvironmentManager.ensureProjectEnvironments(project);
-        const candidates = TaskRouter.buildCandidatesFromEnvironments(
-          slots,
-          this.deps.providerRegistry,
-          this.activeProviderCounts,
-        );
-        const decision = this.deps.taskRouter.routeTask(task, role, candidates);
-
-        if (!decision.routed || !decision.providerId) {
-          this.releaseTaskReservations(key, wf.projectId, null);
-          activeForWorkflow -= 1;
-          wf = await this.deps.workflowManager.transitionTaskStatus(
-            workflowId,
-            task.id,
-            'blocked',
-            { reason: decision.reason },
-          );
+        const key = this.taskKey(workflowId, task.id);
+        if (this.inFlightTaskKeys.has(key)) {
           continue;
         }
 
-        assignedProvider = decision.providerId;
-        this.incrementProviderCount(assignedProvider);
+        if (task.writeAccessRequired && this.activeWriteTaskByProject.has(tickProjectId)) {
+          continue;
+        }
 
-        await this.deps.workflowManager.assignTask(workflowId, task.id, {
-          providerId: assignedProvider,
-          accountId: decision.accountId,
-          reason: decision.reason,
-        });
-        await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'assigned', {
-          reason: `Assigned to ${assignedProvider}.`,
-        });
-        wf = await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'running', {
-          reason: `Dispatched to ${assignedProvider}.`,
-        });
+        // Reserve slots synchronously before any await to prevent race conditions
+        this.inFlightTaskKeys.add(key);
+        if (task.writeAccessRequired) {
+          this.activeWriteTaskByProject.set(tickProjectId, key);
+        }
+        activeForWorkflow += 1;
 
-        const runningTask = wf.tasks.find((t) => t.id === task.id)!;
-        const dispatchContextBase = {
-          workflow: wf,
-          task: runningTask,
-          role,
-          providerId: assignedProvider,
-          accountId: decision.accountId,
-          projectRootPath: project.rootPath,
-          writeAccessApproved: task.writeAccessRequired && !task.requiresApproval,
-        };
+        let assignedProvider: ProviderId | null = null;
+        try {
+          const latestWf = await this.deps.workflowManager.getOrThrow(workflowId);
+          if (latestWf.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            break;
+          }
+          const latestTask = latestWf.tasks.find((t) => t.id === task.id);
+          if (
+            !latestTask ||
+            latestTask.status !== 'ready' ||
+            (latestTask.writeAccessRequired && latestTask.requiresApproval)
+          ) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            continue;
+          }
 
-        void this.executeDispatchedTask(key, dispatchContextBase);
-      } catch (error) {
-        this.releaseTaskReservations(key, wf.projectId, assignedProvider);
-        activeForWorkflow -= 1;
-        this.logger.error('Failed to dispatch task', {
-          workflowId,
-          taskId: task.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        const currentTask = (await this.deps.workflowManager.getOrThrow(workflowId)).tasks.find(
-          (t) => t.id === task.id,
-        );
-        if (currentTask && currentTask.status !== 'failed' && currentTask.status !== 'cancelled') {
-          await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'failed', {
-            error: error instanceof Error ? error.message : String(error),
-            reason: 'Task dispatch failed.',
+          const role = this.deps.roleRegistry.getOrThrow(latestTask.roleId);
+          const slots = await this.deps.agentEnvironmentManager.ensureProjectEnvironments(project);
+
+          const postEnvWf = await this.deps.workflowManager.getOrThrow(workflowId);
+          if (postEnvWf.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            break;
+          }
+          const postEnvTask = postEnvWf.tasks.find((t) => t.id === task.id);
+          if (
+            !postEnvTask ||
+            postEnvTask.status !== 'ready' ||
+            (postEnvTask.writeAccessRequired && postEnvTask.requiresApproval)
+          ) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            continue;
+          }
+
+          // Milestone 3 AccountManager integration: pass accountIdsByProvider here once
+          // ExecutionManager & account selection wiring are added.
+          const candidates = TaskRouter.buildCandidatesFromEnvironments(
+            slots,
+            this.deps.providerRegistry,
+            this.activeProviderCounts,
+          );
+          const decision = this.deps.taskRouter.routeTask(postEnvTask, role, candidates);
+
+          if (!decision.routed || !decision.providerId) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            wf = await this.deps.workflowManager.transitionTaskStatus(
+              workflowId,
+              task.id,
+              'blocked',
+              { reason: decision.reason },
+            );
+            madeCascadingProgress = true;
+            continue;
+          }
+
+          assignedProvider = decision.providerId;
+          this.incrementProviderCount(assignedProvider);
+
+          await this.deps.workflowManager.assignTask(workflowId, task.id, {
+            providerId: assignedProvider,
+            accountId: decision.accountId,
+            reason: decision.reason,
           });
+          await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'assigned', {
+            reason: `Assigned to ${assignedProvider}.`,
+          });
+          wf = await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'running', {
+            reason: `Dispatched to ${assignedProvider}.`,
+          });
+
+          if (this.cancellingWorkflows.has(workflowId)) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, assignedProvider) ||
+              releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            break;
+          }
+
+          const runningTask = wf.tasks.find((t) => t.id === task.id)!;
+          const dispatchContextBase = {
+            workflow: wf,
+            task: runningTask,
+            role,
+            providerId: assignedProvider,
+            accountId: decision.accountId,
+            projectRootPath: project.rootPath,
+            writeAccessApproved: runningTask.writeAccessRequired && !runningTask.requiresApproval,
+          };
+
+          void this.executeDispatchedTask(key, dispatchContextBase);
+        } catch (error) {
+          releasedProjectWriteLock =
+            this.releaseTaskReservations(key, tickProjectId, assignedProvider) ||
+            releasedProjectWriteLock;
+          activeForWorkflow -= 1;
+
+          const latestOnError = await this.deps.workflowManager.getOrThrow(workflowId);
+          const currentTask = latestOnError.tasks.find((t) => t.id === task.id);
+          if (
+            latestOnError.status !== 'running' ||
+            this.cancellingWorkflows.has(workflowId) ||
+            !currentTask ||
+            currentTask.status === 'cancelled' ||
+            currentTask.status === 'failed' ||
+            currentTask.status === 'completed'
+          ) {
+            if (latestOnError.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
+              break;
+            }
+            continue;
+          }
+
+          this.logger.error('Failed to dispatch task', {
+            workflowId,
+            taskId: task.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          const fallbackStatus =
+            currentTask.status === 'assigned' ||
+            currentTask.status === 'running' ||
+            currentTask.status === 'evaluating'
+              ? 'failed'
+              : 'blocked';
+          await this.deps.workflowManager.transitionTaskStatus(
+            workflowId,
+            task.id,
+            fallbackStatus,
+            {
+              error: error instanceof Error ? error.message : String(error),
+              reason: 'Task dispatch failed.',
+            },
+          );
+          madeCascadingProgress = true;
         }
       }
-    }
 
-    // Step E: Settlement check
-    const settledCheckWf = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (settledCheckWf.status !== 'running') {
-      return;
-    }
-
-    const remainingInFlight = this.countInFlightForWorkflow(workflowId);
-    if (remainingInFlight > 0) {
-      return;
-    }
-
-    const hasWaitingApproval = settledCheckWf.tasks.some((t) => t.status === 'awaiting_approval');
-    if (hasWaitingApproval) {
-      this.resolveWaiters(this.idleWaiters, workflowId);
-      return;
-    }
-
-    const hasReadyWaitingOnProjectWriteLock = settledCheckWf.tasks.some(
-      (t) =>
-        t.status === 'ready' &&
-        t.writeAccessRequired &&
-        this.activeWriteTaskByProject.has(settledCheckWf.projectId),
-    );
-    if (hasReadyWaitingOnProjectWriteLock) {
-      return;
-    }
-
-    const hasPendingOrReady = settledCheckWf.tasks.some(
-      (t) => t.status === 'pending' || t.status === 'ready',
-    );
-    if (hasPendingOrReady) {
-      const state = this.schedulingState.get(workflowId);
-      if (state) {
-        state.rerun = true;
+      // Step E: Settlement check
+      const settledCheckWf = await this.deps.workflowManager.getOrThrow(workflowId);
+      if (settledCheckWf.status !== 'running') {
+        return;
       }
-      return;
+
+      const remainingInFlight = this.countInFlightForWorkflow(workflowId);
+      if (remainingInFlight > 0) {
+        return;
+      }
+
+      if (settledCheckWf.tasks.every((t) => SETTLED_TASK_STATUSES.has(t.status))) {
+        const allCompleted = settledCheckWf.tasks.every((t) => t.status === 'completed');
+        const someCompleted = settledCheckWf.tasks.some((t) => t.status === 'completed');
+        const outcome = allCompleted ? 'completed' : someCompleted ? 'partial' : 'failed';
+        const terminalStatus = allCompleted ? 'completed' : 'failed';
+        const { workflow: finalWf, settled } = await this.deps.workflowManager.settleWorkflow(
+          workflowId,
+          terminalStatus,
+          (w) => this.buildFinalReport(w, outcome),
+        );
+        if (settled) {
+          this.activeWorkflowProjects.delete(workflowId);
+          this.resolveWaiters(this.idleWaiters, workflowId, finalWf);
+          this.resolveWaiters(this.completionWaiters, workflowId, finalWf);
+          this.deps.onWorkflowSettled?.(finalWf);
+        }
+        return;
+      }
+
+      if (madeCascadingProgress) {
+        const state = this.schedulingState.get(workflowId);
+        if (state) {
+          state.rerun = true;
+        }
+        return;
+      }
+
+      const hasReadyWaitingOnProjectWriteLock = settledCheckWf.tasks.some(
+        (t) =>
+          t.status === 'ready' &&
+          t.writeAccessRequired &&
+          !t.requiresApproval &&
+          this.activeWriteTaskByProject.has(settledCheckWf.projectId),
+      );
+      if (hasReadyWaitingOnProjectWriteLock) {
+        return;
+      }
+
+      const hasWaitingApproval = settledCheckWf.tasks.some(
+        (t) => t.status === 'awaiting_approval',
+      );
+      if (!hasWaitingApproval) {
+        this.logger.warn('Workflow scheduling stopped with no schedulable tasks', {
+          workflowId,
+          taskStatuses: settledCheckWf.tasks.map((t) => ({ id: t.id, status: t.status })),
+        });
+      }
+      this.resolveWaiters(this.idleWaiters, workflowId, settledCheckWf);
+    } finally {
+      if (releasedProjectWriteLock) {
+        this.scheduleSiblingProjectWakeup(tickProjectId, workflowId);
+      }
     }
-
-    // All tasks are settled (completed, failed, blocked, cancelled)
-    const allCompleted = settledCheckWf.tasks.every((t) => t.status === 'completed');
-    const someCompleted = settledCheckWf.tasks.some((t) => t.status === 'completed');
-    const outcome = allCompleted ? 'completed' : someCompleted ? 'partial' : 'failed';
-    const finalReport = this.buildFinalReport(settledCheckWf, outcome);
-    await this.deps.workflowManager.setFinalReport(workflowId, finalReport);
-
-    const terminalStatus = allCompleted ? 'completed' : 'failed';
-    const finalWf = await this.deps.workflowManager.transitionWorkflowStatus(
-      workflowId,
-      terminalStatus,
-      finalReport.summary,
-    );
-    this.activeWorkflowProjects.delete(workflowId);
-    this.resolveWaiters(this.idleWaiters, workflowId);
-    this.resolveWaiters(this.completionWaiters, workflowId);
-    this.deps.onWorkflowSettled?.(finalWf);
   }
 
   private releaseTaskReservations(
     taskKey: string,
     projectId: string,
     providerId: ProviderId | null,
-  ): void {
+  ): boolean {
     this.inFlightTaskKeys.delete(taskKey);
+    let releasedProjectWriteLock = false;
     if (this.activeWriteTaskByProject.get(projectId) === taskKey) {
       this.activeWriteTaskByProject.delete(projectId);
+      releasedProjectWriteLock = true;
     }
     if (providerId) {
       this.decrementProviderCount(providerId);
+    }
+    return releasedProjectWriteLock;
+  }
+
+  private scheduleSiblingProjectWakeup(projectId: string, excludeWorkflowId: string): void {
+    if (this.activeWriteTaskByProject.has(projectId)) {
+      return;
+    }
+    const siblingIds: string[] = [];
+    for (const [otherWorkflowId, otherProjectId] of this.activeWorkflowProjects.entries()) {
+      if (otherWorkflowId !== excludeWorkflowId && otherProjectId === projectId) {
+        siblingIds.push(otherWorkflowId);
+      }
+    }
+    if (siblingIds.length === 0) {
+      return;
+    }
+
+    let pending = this.pendingProjectWakeups.get(projectId);
+    const shouldScheduleFlush = !pending;
+    if (!pending) {
+      pending = new Set<string>();
+      this.pendingProjectWakeups.set(projectId, pending);
+    }
+    for (const id of siblingIds) {
+      pending.add(id);
+    }
+
+    if (shouldScheduleFlush) {
+      void Promise.resolve().then(() => this.flushProjectWakeup(projectId));
+    }
+  }
+
+  private async flushProjectWakeup(projectId: string): Promise<void> {
+    const targets = this.pendingProjectWakeups.get(projectId);
+    if (!targets || targets.size === 0) {
+      this.pendingProjectWakeups.delete(projectId);
+      return;
+    }
+    this.pendingProjectWakeups.delete(projectId);
+
+    for (const workflowId of targets) {
+      if (this.activeWriteTaskByProject.has(projectId)) {
+        break;
+      }
+      if (this.activeWorkflowProjects.get(workflowId) !== projectId) {
+        continue;
+      }
+      try {
+        await this.scheduleWorkflow(workflowId);
+      } catch (error) {
+        this.logger.error('Failed to wake sibling workflow on project write-lock release', {
+          projectId,
+          workflowId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
@@ -642,9 +885,12 @@ export class OrchestratorService {
     }, workflow.executionSettings.defaultTimeoutMs);
     this.taskTimeouts.set(taskKey, timeoutTimer);
 
-    const heldProjectWriteLock = this.activeWriteTaskByProject.get(workflow.projectId) === taskKey;
-
     try {
+      if (this.cancellingWorkflows.has(workflow.id)) {
+        controller.abort('Workflow cancellation in progress.');
+        return;
+      }
+
       const context: TaskDispatchContext = { ...baseContext, signal: controller.signal };
       const outcome = await this.dispatcher!.dispatch(context);
 
@@ -725,7 +971,12 @@ export class OrchestratorService {
 
       const latest = await this.deps.workflowManager.getOrThrow(workflow.id);
       const currentTask = latest.tasks.find((t) => t.id === task.id);
-      if (!currentTask || currentTask.status === 'cancelled' || currentTask.status === 'failed') {
+      if (
+        !currentTask ||
+        currentTask.status === 'cancelled' ||
+        currentTask.status === 'failed' ||
+        currentTask.status === 'completed'
+      ) {
         return;
       }
 
@@ -747,16 +998,16 @@ export class OrchestratorService {
       clearTimeout(timeoutTimer);
       this.taskTimeouts.delete(taskKey);
       this.taskControllers.delete(taskKey);
-      this.releaseTaskReservations(taskKey, workflow.projectId, providerId);
+      const releasedProjectWriteLock = this.releaseTaskReservations(
+        taskKey,
+        workflow.projectId,
+        providerId,
+      );
 
       await this.scheduleWorkflow(workflow.id);
 
-      if (heldProjectWriteLock) {
-        for (const [otherWorkflowId, otherProjectId] of this.activeWorkflowProjects.entries()) {
-          if (otherWorkflowId !== workflow.id && otherProjectId === workflow.projectId) {
-            await this.scheduleWorkflow(otherWorkflowId);
-          }
-        }
+      if (releasedProjectWriteLock) {
+        this.scheduleSiblingProjectWakeup(workflow.projectId, workflow.id);
       }
     }
   }

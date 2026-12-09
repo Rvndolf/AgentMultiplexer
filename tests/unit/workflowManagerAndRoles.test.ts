@@ -193,4 +193,138 @@ describe('RoleRegistry & WorkflowManager', () => {
       manager.transitionTaskStatus(wf.id, 't-write', 'assigned'),
     ).rejects.toThrow(/explicit approval/i);
   });
+
+  it('enforces consistent write approval combinations and rejects approveTask on terminal workflows/tasks', async () => {
+    const dir = await makeTempDir();
+    const manager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const projectId = crypto.randomUUID();
+
+    const makeTwoWriteWf = () =>
+      manager.createManual({
+        projectId,
+        title: 'Write Approval Matrix',
+        objective: 'Verify per-task and workflow-wide approval consistency',
+        tasks: [
+          {
+            id: 't-write-1',
+            title: 'Write 1',
+            description: 'First write',
+            roleId: 'developer',
+            priority: 'high',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: true,
+          },
+          {
+            id: 't-write-2',
+            title: 'Write 2',
+            description: 'Second write',
+            roleId: 'developer',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: true,
+          },
+        ],
+      });
+
+    const wfConflict = await makeTwoWriteWf();
+    await expect(
+      manager.approveWorkflow(wfConflict.id, {
+        allowWriteActions: false,
+        approveAllWriteTasks: true,
+      }),
+    ).rejects.toThrow(/conflicting approval options/i);
+
+    await expect(
+      manager.approveWorkflow(wfConflict.id, { approveAllWriteTasks: true }),
+    ).rejects.toThrow(/conflicting approval options/i);
+
+    await expect(
+      manager.approveWorkflow(wfConflict.id, { approveWriteTaskIds: ['non-existent'] }),
+    ).rejects.toThrow(/unknown task id/i);
+
+    // Per-task approval via approveWorkflow preserves allowWriteActions: false and only unlocks listed task
+    const perTaskApproved = await manager.approveWorkflow(wfConflict.id, {
+      allowWriteActions: false,
+      approveWriteTaskIds: ['t-write-1'],
+    });
+    expect(perTaskApproved.executionSettings.allowWriteActions).toBe(false);
+    expect(perTaskApproved.tasks.find((t) => t.id === 't-write-1')?.requiresApproval).toBe(false);
+    expect(perTaskApproved.tasks.find((t) => t.id === 't-write-2')?.requiresApproval).toBe(true);
+
+    // approveTask() on t-write-2 must NOT flip workflow-wide executionSettings.allowWriteActions
+    const afterApproveTask = await manager.approveTask(wfConflict.id, 't-write-2');
+    expect(afterApproveTask.executionSettings.allowWriteActions).toBe(false);
+    expect(afterApproveTask.tasks.find((t) => t.id === 't-write-2')?.requiresApproval).toBe(false);
+
+    // allowWriteActions: true without approveAllWriteTasks still requires per-task approval
+    const wfSelective = await makeTwoWriteWf();
+    const selectiveApproved = await manager.approveWorkflow(wfSelective.id, {
+      allowWriteActions: true,
+    });
+    expect(selectiveApproved.executionSettings.allowWriteActions).toBe(true);
+    expect(selectiveApproved.tasks.every((t) => t.requiresApproval)).toBe(true);
+
+    // Terminal workflows (completed, failed, cancelled) reject approveTask()
+    for (const terminalStatus of ['completed', 'failed', 'cancelled'] as const) {
+      const wfTerm = await makeTwoWriteWf();
+      await manager.approveWorkflow(wfTerm.id);
+      await manager.transitionWorkflowStatus(wfTerm.id, 'running', 'Start');
+      await manager.transitionWorkflowStatus(wfTerm.id, terminalStatus, `End as ${terminalStatus}`);
+      await expect(manager.approveTask(wfTerm.id, 't-write-1')).rejects.toThrow(
+        /terminal workflow/i,
+      );
+    }
+
+    // Terminal task rejects approveTask() on a running workflow
+    const wfTermTask = await makeTwoWriteWf();
+    await manager.approveWorkflow(wfTermTask.id);
+    await manager.transitionWorkflowStatus(wfTermTask.id, 'running', 'Start');
+    await manager.transitionTaskStatus(wfTermTask.id, 't-write-1', 'cancelled');
+    await expect(manager.approveTask(wfTermTask.id, 't-write-1')).rejects.toThrow(
+      /terminal status/i,
+    );
+  });
+
+  it('serializes concurrent createManual, listByProject, and get calls under normalized project locks', async () => {
+    const dir = await makeTempDir();
+    const manager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const projectId = crypto.randomUUID();
+
+    const makeManualInput = (idx: number) => ({
+      projectId,
+      title: `Concurrent ${idx}`,
+      objective: `Objective ${idx}`,
+      tasks: [
+        {
+          id: `t-${idx}`,
+          title: `Task ${idx}`,
+          description: 'Read-only check',
+          roleId: 'researcher',
+          priority: 'medium' as const,
+          dependencies: [],
+          acceptanceCriteria: ['Done'],
+          writeAccessRequired: false,
+        },
+      ],
+    });
+
+    const [wf1, wf2, listedBefore] = await Promise.all([
+      manager.createManual(makeManualInput(1)),
+      manager.createManual(makeManualInput(2)),
+      manager.listByProject(projectId),
+    ]);
+
+    const [listedAfter, got1, got2] = await Promise.all([
+      manager.listByProject(projectId),
+      manager.get(projectId, wf1.id),
+      manager.get(projectId, wf2.id),
+    ]);
+
+    expect(Array.isArray(listedBefore)).toBe(true);
+    expect(listedAfter.map((w) => w.id).sort()).toEqual([wf1.id, wf2.id].sort());
+    expect(got1?.id).toBe(wf1.id);
+    expect(got2?.id).toBe(wf2.id);
+  });
 });
