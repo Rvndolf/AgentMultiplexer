@@ -330,11 +330,18 @@ describe('Phase 4 Milestone 4 Stage D — Persisted Workflow Recovery After Rest
     await workflowManager.transitionWorkflowStatus(wfPaused.id, 'paused', 'User paused');
 
     const restarted = await createRestartableEnv(dir);
+    restarted.orchestrator.setDispatcher({
+      dispatch: async (ctx) => ({ status: 'completed', report: makeReport(ctx.task.id) }),
+    });
     await restarted.recovery.reconcileOnStartup({ autoResumeWorkflows: true });
 
     const recWrite = await restarted.workflowManager.getOrThrow(wfWrite.id);
     expect(recWrite.tasks.find((t) => t.id === 'w1')?.status).toBe('awaiting_approval');
     expect(recWrite.tasks.find((t) => t.id === 'w1')?.requiresApproval).toBe(true);
+
+    // Repeat reconcileOnStartup({ autoResumeWorkflows: true }) on already-recovered workflow waiting on approval must be a no-op
+    const repeatPass = await restarted.recovery.reconcileOnStartup({ autoResumeWorkflows: true });
+    expect(repeatPass.reconciledWorkflows).toBe(0);
 
     const recPaused = await restarted.workflowManager.getOrThrow(wfPaused.id);
     expect(recPaused.status).toBe('paused');

@@ -528,6 +528,18 @@ export class RecoveryService {
         'workflow_recovered',
         'Workflow reconciled after application restart and paused pending explicit resume.',
       );
+    } else if (!mutated && wf.recoveredAt) {
+      return {
+        workflowId: wf.id,
+        projectId: wf.projectId,
+        previousStatus,
+        newStatus: wf.status,
+        reconciled: false,
+        resumed: false,
+        taskActions,
+        summary: `Workflow "${wf.title}" was already recovered; skipped.`,
+        recoveredAt: wf.recoveredAt,
+      };
     } else {
       wf.recoveredAt = now;
       mutated = true;
