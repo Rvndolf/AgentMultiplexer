@@ -8,10 +8,13 @@ import {
   evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  UnsupportedHeadlessExecutionError,
   type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
+  type ProviderBuildHeadlessInput,
   type ProviderBuildLaunchInput,
+  type ProviderHeadlessSpec,
   type ProviderLaunchEligibilityDecision,
   type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
@@ -46,6 +49,13 @@ const CODEX_CAPABILITIES: ProviderCapabilities = {
     authRequirement: 'required',
     allowLaunchOnProbeFailure: false,
     allowLaunchOnUnknownAuth: true,
+  },
+  headlessExecution: {
+    readOnly: true,
+    write: true,
+    accountIsolation: 'cli-default-only',
+    notes:
+      'Uses `codex exec --json` with `--sandbox read-only` or `--sandbox workspace-write --approve-for-me` and stdin prompt delivery (`-`). Multi-account OAuth isolation via CODEX_HOME is unverified.',
   },
 };
 
@@ -261,6 +271,45 @@ export class CodexAdapter implements ProviderAdapter {
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,
+    };
+  }
+
+  async buildHeadlessSpec(input: ProviderBuildHeadlessInput): Promise<ProviderHeadlessSpec> {
+    if (input.writeAccessRequired && !input.writeAccessApproved) {
+      throw new UnsupportedHeadlessExecutionError(
+        'unsupported_write',
+        'Codex write task requires explicit write approval before execution.',
+      );
+    }
+
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Codex CLI is not installed.');
+    }
+
+    const args = ['exec', '--json', '--color', 'never', '-C', input.workingDirectory];
+    if (input.writeAccessApproved) {
+      args.push('--sandbox', 'workspace-write', '--approve-for-me');
+    } else {
+      args.push('--sandbox', 'read-only');
+    }
+    if (input.model) {
+      args.push('--model', input.model);
+    }
+    if (input.skipGitRepoCheck) {
+      args.push('--skip-git-repo-check');
+    }
+    args.push('-');
+
+    return {
+      executable: resolved.executablePath,
+      args,
+      cwd: input.workingDirectory,
+      envOverrides: input.accountEnvOverrides,
+      stdinInput: input.prompt,
     };
   }
 }

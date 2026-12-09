@@ -31,6 +31,47 @@ export interface ProviderLaunchSpec {
   initialInput?: string;
 }
 
+export type UnsupportedHeadlessExecutionCode =
+  | 'unsupported_write'
+  | 'unsupported_account'
+  | 'unsupported_platform'
+  | 'unsupported_provider';
+
+export class UnsupportedHeadlessExecutionError extends Error {
+  constructor(
+    public readonly code: UnsupportedHeadlessExecutionCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'UnsupportedHeadlessExecutionError';
+  }
+}
+
+export interface ProviderHeadlessSpec {
+  executable: string;
+  args: string[];
+  cwd: string;
+  envOverrides: Record<string, string>;
+  stdinInput?: string;
+}
+
+export interface ProviderBuildHeadlessInput {
+  workingDirectory: string;
+  prompt: string;
+  writeAccessRequired: boolean;
+  writeAccessApproved: boolean;
+  allowOpenCodeAutoApprove?: boolean;
+  timeoutMs?: number;
+  model?: string;
+  resumeNativeConversationId?: string;
+  title?: string;
+  skipGitRepoCheck?: boolean;
+  account: AccountProfile | null;
+  accountEnvOverrides: Record<string, string>;
+  customExecutablePath?: string;
+  resolvedProviderInfo?: ProviderInfo;
+}
+
 export interface ProviderAvailabilityResult {
   availability: AccountAvailability;
   authMethod?: EnvironmentAuthMethod | null;
@@ -90,6 +131,8 @@ export interface ProviderAdapter {
   ): Promise<ProviderLaunchSpec>;
 
   buildLaunchSpec(input: ProviderBuildLaunchInput): Promise<ProviderLaunchSpec>;
+
+  buildHeadlessSpec?(input: ProviderBuildHeadlessInput): Promise<ProviderHeadlessSpec>;
 
   discoverConversations?(scope: {
     workingDirectory?: string;

@@ -9,10 +9,13 @@ import {
   evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  UnsupportedHeadlessExecutionError,
   type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
+  type ProviderBuildHeadlessInput,
   type ProviderBuildLaunchInput,
+  type ProviderHeadlessSpec,
   type ProviderLaunchEligibilityDecision,
   type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
@@ -34,6 +37,13 @@ const ANTIGRAVITY_CAPABILITIES: ProviderCapabilities = {
     authRequirement: 'required',
     allowLaunchOnProbeFailure: false,
     allowLaunchOnUnknownAuth: true,
+  },
+  headlessExecution: {
+    readOnly: true,
+    write: false,
+    accountIsolation: 'cli-default-only',
+    notes:
+      'Read-only headless execution uses --mode plan --sandbox (without --disable-slash-commands); write execution is disabled until non-interactive write permissions are independently verified.',
   },
 };
 
@@ -251,6 +261,54 @@ export class AntigravityAdapter implements ProviderAdapter {
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,
+    };
+  }
+
+  async buildHeadlessSpec(input: ProviderBuildHeadlessInput): Promise<ProviderHeadlessSpec> {
+    if (input.writeAccessRequired || input.writeAccessApproved) {
+      throw new UnsupportedHeadlessExecutionError(
+        'unsupported_write',
+        'Antigravity headless write execution is disabled until its non-interactive write permission behavior is independently verified.',
+      );
+    }
+
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Antigravity CLI is not installed.');
+    }
+
+    // Never combine --mode plan with --disable-slash-commands (verified to nullify --mode plan).
+    // Prepend a non-slash header if the prompt starts with '/' so it cannot trigger slash commands.
+    const safePrompt = input.prompt.trimStart().startsWith('/')
+      ? `Task Context:\n${input.prompt}`
+      : input.prompt;
+    const timeoutSec = Math.max(10, Math.ceil((input.timeoutMs ?? 300_000) / 1000));
+
+    const args = [
+      '--output-format',
+      'stream-json',
+      '--mode',
+      'plan',
+      '--sandbox',
+      '--print-timeout',
+      `${timeoutSec}s`,
+    ];
+    if (input.model) {
+      args.push('--model', input.model);
+    }
+    if (input.resumeNativeConversationId) {
+      args.push('--conversation', input.resumeNativeConversationId);
+    }
+    args.push('--print', safePrompt);
+
+    return {
+      executable: resolved.executablePath,
+      args,
+      cwd: input.workingDirectory,
+      envOverrides: input.accountEnvOverrides,
     };
   }
 

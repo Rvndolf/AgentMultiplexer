@@ -9,10 +9,13 @@ import {
   evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  UnsupportedHeadlessExecutionError,
   type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
+  type ProviderBuildHeadlessInput,
   type ProviderBuildLaunchInput,
+  type ProviderHeadlessSpec,
   type ProviderLaunchEligibilityDecision,
   type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
@@ -34,6 +37,13 @@ const OPENCODE_CAPABILITIES: ProviderCapabilities = {
     authRequirement: 'optional',
     allowLaunchOnProbeFailure: true,
     allowLaunchOnUnknownAuth: true,
+  },
+  headlessExecution: {
+    readOnly: true,
+    write: true,
+    accountIsolation: 'verified',
+    notes:
+      'Uses `opencode run --format json --standalone --archived`; supports isolated XDG profile directories; `--auto` is strictly gated on explicit write approval and `allowOpenCodeAutoApprove`.',
   },
 };
 
@@ -433,6 +443,45 @@ export class OpenCodeAdapter implements ProviderAdapter {
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,
+    };
+  }
+
+  async buildHeadlessSpec(input: ProviderBuildHeadlessInput): Promise<ProviderHeadlessSpec> {
+    if (input.writeAccessRequired && !input.writeAccessApproved) {
+      throw new UnsupportedHeadlessExecutionError(
+        'unsupported_write',
+        'OpenCode write task requires explicit write approval before execution.',
+      );
+    }
+
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'OpenCode CLI is not installed.');
+    }
+
+    const args = ['run', '--format', 'json', '--standalone', '--archived'];
+    if (input.writeAccessApproved && input.allowOpenCodeAutoApprove === true) {
+      args.push('--auto');
+    }
+    if (input.model) {
+      args.push('--model', input.model);
+    }
+    if (input.resumeNativeConversationId) {
+      args.push('--session', input.resumeNativeConversationId);
+    }
+    if (input.title) {
+      args.push('--title', input.title);
+    }
+    args.push(input.prompt);
+
+    return {
+      executable: resolved.executablePath,
+      args,
+      cwd: input.workingDirectory,
+      envOverrides: input.accountEnvOverrides,
     };
   }
 
