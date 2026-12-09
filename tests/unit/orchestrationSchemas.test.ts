@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import type { GeneratedPlanPayload } from '@shared/types';
 import {
   InvalidTaskTransitionError,
+  acceptanceCriterionSchema,
   assertValidTaskTransition,
   buildDraftWorkflowFromPlan,
   buildManualDraftWorkflow,
   isValidTaskTransition,
+  migrateWorkflowList,
   validateGeneratedPlan,
   validateTaskDependencyGraph,
 } from '@main/services/orchestration/orchestrationSchemas';
@@ -155,5 +157,146 @@ describe('Phase 4 Milestone 1 Orchestration Schemas & DAG Validation', () => {
     expect(manualDraft.mode).toBe('manual');
     expect(manualDraft.coordinatorProviderId).toBeNull();
     expect(manualDraft.status).toBe('awaiting_approval');
+  });
+
+  it('validates structured acceptance criteria and rejects path traversal or missing fields', () => {
+    const valid = acceptanceCriterionSchema.safeParse({
+      id: 'c1',
+      kind: 'file_exists',
+      description: 'Auth file created',
+      targetPath: 'src/auth.ts',
+      required: true,
+    });
+    expect(valid.success).toBe(true);
+
+    const traversal = acceptanceCriterionSchema.safeParse({
+      id: 'c2',
+      kind: 'file_exists',
+      description: 'Escape',
+      targetPath: '../etc/passwd',
+      required: true,
+    });
+    expect(traversal.success).toBe(false);
+
+    const absPath = acceptanceCriterionSchema.safeParse({
+      id: 'c3',
+      kind: 'file_modified',
+      description: 'Abs path',
+      targetPath: '/tmp/foo.ts',
+      required: true,
+    });
+    expect(absPath.success).toBe(false);
+
+    const missingText = acceptanceCriterionSchema.safeParse({
+      id: 'c4',
+      kind: 'output_contains',
+      description: 'Missing expectedText',
+      required: true,
+    });
+    expect(missingText.success).toBe(false);
+  });
+
+  it('migrates v1 workflow records to v2 while preserving tasks, reports, and blocked dependency provenance', () => {
+    const now = new Date().toISOString();
+    const wfId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    const v1Workflow = {
+      schemaVersion: 1,
+      id: wfId,
+      projectId,
+      title: 'Legacy v1',
+      objective: 'Test migration',
+      status: 'failed',
+      mode: 'manual',
+      coordinatorProviderId: null,
+      coordinatorModelId: null,
+      executionSettings: {
+        maxConcurrency: 2,
+        maxConcurrentWriteTasks: 1,
+        defaultMaxRetries: 2,
+        defaultTimeoutMs: 60000,
+        requireApprovalBeforeRun: true,
+        allowWriteActions: false,
+        allowOpenCodeAutoApprove: false,
+      },
+      tasks: [
+        {
+          id: 't1',
+          workflowId: wfId,
+          projectId,
+          title: 'First',
+          description: 'First task',
+          roleId: 'researcher',
+          priority: 'high',
+          status: 'failed',
+          dependencies: [],
+          acceptanceCriteria: ['Done'],
+          requiresApproval: false,
+          writeAccessRequired: false,
+          assignedProviderId: 'codex',
+          assignedAccountId: null,
+          assignmentReason: 'Test',
+          executionRunId: null,
+          associatedTerminalId: null,
+          nativeSessionId: null,
+          retryCount: 1,
+          maxRetries: 2,
+          revisionFeedback: null,
+          report: null,
+          evaluation: null,
+          error: 'Boom',
+          logs: [],
+          createdAt: now,
+          startedAt: now,
+          completedAt: now,
+        },
+        {
+          id: 't2',
+          workflowId: wfId,
+          projectId,
+          title: 'Second',
+          description: 'Dependent task',
+          roleId: 'researcher',
+          priority: 'medium',
+          status: 'blocked',
+          dependencies: ['t1'],
+          acceptanceCriteria: ['Done'],
+          requiresApproval: false,
+          writeAccessRequired: false,
+          assignedProviderId: null,
+          assignedAccountId: null,
+          assignmentReason: null,
+          executionRunId: null,
+          associatedTerminalId: null,
+          nativeSessionId: null,
+          retryCount: 0,
+          maxRetries: 2,
+          revisionFeedback: null,
+          report: null,
+          evaluation: null,
+          error: null,
+          logs: [],
+          createdAt: now,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+      risks: [],
+      planSummary: 'Legacy plan',
+      finalReport: null,
+      history: [],
+      createdAt: now,
+      updatedAt: now,
+      approvedAt: now,
+      completedAt: now,
+    };
+
+    const migrated = migrateWorkflowList([v1Workflow], 1);
+    expect(migrated).toHaveLength(1);
+    expect(migrated[0]?.schemaVersion).toBe(2);
+    expect(migrated[0]?.executionSettings.defaultMaxRevisions).toBe(2);
+    expect(migrated[0]?.tasks[0]?.retryCount).toBe(1);
+    expect(migrated[0]?.tasks[0]?.revisionCount).toBe(0);
+    expect(migrated[0]?.tasks[1]?.blockedReasonKind).toBe('dependency');
   });
 });

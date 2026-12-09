@@ -186,6 +186,19 @@ export class ExecutionManager implements TaskDispatcher {
         ? 'Execution Boundary: Write access has been explicitly approved for this task within the project workspace.'
         : 'Execution Boundary: READ-ONLY mode. Do not modify files, write to disk, or run destructive commands.',
     ];
+    if (task.structuredCriteria && task.structuredCriteria.length > 0) {
+      const formattedCriteria = task.structuredCriteria
+        .map((c, i) => {
+          const details: string[] = [];
+          if (c.targetPath) details.push(`targetPath=${c.targetPath}`);
+          if (c.expectedCommand) details.push(`expectedCommand=${c.expectedCommand}`);
+          if (c.expectedText) details.push(`expectedText=${c.expectedText}`);
+          const suffix = details.length > 0 ? ` (${details.join(', ')})` : '';
+          return `${i + 1}. [${c.kind}${c.required ? ', required' : ''}] ${c.description}${suffix}`;
+        })
+        .join('\n');
+      sections.push(`Structured Acceptance Criteria:\n${formattedCriteria}`);
+    }
     if (task.revisionFeedback) {
       sections.push(`Revision Feedback:\n${task.revisionFeedback}`);
     }

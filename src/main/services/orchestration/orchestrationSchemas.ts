@@ -1,14 +1,18 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { z } from 'zod';
 import type {
   CoordinatorProviderId,
   GeneratedPlanPayload,
   GeneratedPlanTaskInput,
   OrchestratedTask,
+  TaskBlockedReasonKind,
   WorkflowExecutionSettings,
   WorkflowRecord,
   WorkflowTaskStatus,
 } from '@shared/types';
+
+export const CURRENT_WORKFLOW_SCHEMA_VERSION = 2;
 
 export const workflowStatusSchema = z.enum([
   'draft',
@@ -36,6 +40,71 @@ export const workflowTaskStatusSchema = z.enum([
 
 export const taskPrioritySchema = z.enum(['low', 'medium', 'high', 'critical']);
 
+export const acceptanceCriterionKindSchema = z.enum([
+  'file_exists',
+  'file_modified',
+  'command_executed',
+  'test_passed',
+  'output_contains',
+  'custom',
+]);
+
+function isSafeRelativeTargetPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return false;
+  }
+  if (path.isAbsolute(trimmed) || path.win32.isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed)) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  return !segments.some((segment) => segment === '..');
+}
+
+export const acceptanceCriterionSchema = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    kind: acceptanceCriterionKindSchema,
+    description: z.string().trim().min(1).max(1000),
+    targetPath: z.string().trim().max(512).nullable().optional(),
+    expectedCommand: z.string().trim().max(512).nullable().optional(),
+    expectedText: z.string().trim().max(1000).nullable().optional(),
+    required: z.boolean(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.kind === 'file_exists' || val.kind === 'file_modified') {
+      if (!val.targetPath || !val.targetPath.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['targetPath'],
+          message: `${val.kind} requires a non-empty relative targetPath.`,
+        });
+      } else if (!isSafeRelativeTargetPath(val.targetPath)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['targetPath'],
+          message: `targetPath "${val.targetPath}" must be a safe relative path without traversal.`,
+        });
+      }
+    }
+    if (val.kind === 'command_executed' && (!val.expectedCommand || !val.expectedCommand.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['expectedCommand'],
+        message: 'command_executed requires a non-empty expectedCommand.',
+      });
+    }
+    if (val.kind === 'output_contains' && (!val.expectedText || !val.expectedText.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['expectedText'],
+        message: 'output_contains requires a non-empty expectedText.',
+      });
+    }
+  });
+
 export const generatedPlanTaskSchema = z
   .object({
     id: z.string().trim().min(1).max(64),
@@ -45,6 +114,7 @@ export const generatedPlanTaskSchema = z
     priority: taskPrioritySchema,
     dependencies: z.array(z.string().trim().min(1).max(64)).max(32),
     acceptanceCriteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+    structuredCriteria: z.array(acceptanceCriterionSchema).max(20).optional(),
     writeAccessRequired: z.boolean(),
     recommendedProviderId: z.string().trim().min(1).max(64).nullable().optional(),
   })
@@ -61,8 +131,10 @@ export const generatedPlanSchema = z
 
 export const taskEvaluationCriterionResultSchema = z
   .object({
+    criterionId: z.string().trim().min(1).max(64).nullable().optional(),
     criterion: z.string().trim().min(1).max(1000),
     met: z.boolean(),
+    status: z.enum(['met', 'not_met', 'inconclusive']).optional(),
     evidence: z.string().trim().min(1).max(2000),
   })
   .strict();
@@ -107,8 +179,11 @@ export const taskEvaluationRecordSchema = z
   .object({
     taskId: z.string().trim().min(1).max(64),
     verdict: z.enum(['approved', 'revision_required', 'failed', 'blocked']),
+    outcomeClass: z.enum(['accepted', 'rejected', 'incomplete', 'inconclusive']).optional(),
+    attemptNumber: z.number().int().positive().optional(),
     summary: z.string().trim().min(1).max(4000),
     criteriaResults: z.array(taskEvaluationCriterionResultSchema).max(30),
+    missingEvidence: z.array(z.string().max(1000)).max(30).optional(),
     revisionFeedback: z.string().max(4000).nullable(),
     evaluatedBy: z.string().trim().min(1).max(64),
     evaluatedAt: z.string(),
@@ -136,6 +211,7 @@ export const orchestratedTaskSchema = z
     status: workflowTaskStatusSchema,
     dependencies: z.array(z.string().trim().min(1).max(64)).max(32),
     acceptanceCriteria: z.array(z.string().trim().min(1).max(1000)).min(1).max(20),
+    structuredCriteria: z.array(acceptanceCriterionSchema).max(20).optional(),
     requiresApproval: z.boolean(),
     writeAccessRequired: z.boolean(),
     assignedProviderId: z.string().trim().min(1).max(64).nullable(),
@@ -146,9 +222,21 @@ export const orchestratedTaskSchema = z
     nativeSessionId: z.string().max(256).nullable(),
     retryCount: z.number().int().nonnegative(),
     maxRetries: z.number().int().nonnegative().max(5),
+    revisionCount: z.number().int().nonnegative().optional(),
+    maxRevisions: z.number().int().nonnegative().max(5).optional(),
     revisionFeedback: z.string().max(4000).nullable(),
     report: agentReportSchema.nullable(),
+    reportHistory: z.array(agentReportSchema).max(20).optional(),
     evaluation: taskEvaluationRecordSchema.nullable(),
+    evaluationHistory: z.array(taskEvaluationRecordSchema).max(20).optional(),
+    lastFailureKind: z
+      .enum(['transient', 'permanent', 'timeout', 'cancelled', 'interrupted'])
+      .nullable()
+      .optional(),
+    blockedReasonKind: z
+      .enum(['dependency', 'routing', 'evaluator', 'approval', 'recovery'])
+      .nullable()
+      .optional(),
     error: z.string().max(4000).nullable(),
     logs: z.array(taskExecutionLogEntrySchema).max(500),
     createdAt: z.string(),
@@ -162,6 +250,8 @@ export const workflowExecutionSettingsSchema = z
     maxConcurrency: z.number().int().min(1).max(8),
     maxConcurrentWriteTasks: z.literal(1),
     defaultMaxRetries: z.number().int().min(0).max(5),
+    defaultMaxRevisions: z.number().int().min(0).max(5).optional(),
+    autoRetryTransientFailures: z.boolean().optional(),
     defaultTimeoutMs: z.number().int().min(10000).max(1800000),
     requireApprovalBeforeRun: z.boolean(),
     allowWriteActions: z.boolean(),
@@ -183,9 +273,13 @@ export const workflowEventSchema = z
       'workflow_completed',
       'workflow_failed',
       'workflow_cancelled',
+      'workflow_recovered',
       'task_transition',
       'task_assigned',
+      'task_evaluated',
+      'task_revision_requested',
       'task_retry',
+      'task_unblocked',
       'replan_requested',
     ]),
     taskId: z.string().max(64).nullable().optional(),
@@ -211,7 +305,7 @@ export const workflowFinalReportSchema = z
 
 export const workflowRecordSchema = z
   .object({
-    schemaVersion: z.literal(1),
+    schemaVersion: z.literal(CURRENT_WORKFLOW_SCHEMA_VERSION),
     id: z.string().uuid(),
     projectId: z.string().uuid(),
     title: z.string().trim().min(1).max(160),
@@ -230,6 +324,7 @@ export const workflowRecordSchema = z
     updatedAt: z.string(),
     approvedAt: z.string().nullable(),
     completedAt: z.string().nullable(),
+    recoveredAt: z.string().nullable().optional(),
   })
   .strict();
 
@@ -246,7 +341,7 @@ export const VALID_TASK_TRANSITIONS: Record<WorkflowTaskStatus, readonly Workflo
   evaluating: ['completed', 'revision_required', 'failed', 'blocked', 'cancelled'],
   revision_required: ['pending', 'ready', 'awaiting_approval', 'failed', 'cancelled'],
   blocked: ['pending', 'ready', 'awaiting_approval', 'failed', 'cancelled'],
-  failed: ['ready', 'cancelled'],
+  failed: ['ready', 'awaiting_approval', 'cancelled'],
   completed: [],
   cancelled: [],
 };
@@ -441,6 +536,8 @@ export const DEFAULT_WORKFLOW_EXECUTION_SETTINGS: WorkflowExecutionSettings = {
   maxConcurrency: 2,
   maxConcurrentWriteTasks: 1,
   defaultMaxRetries: 2,
+  defaultMaxRevisions: 2,
+  autoRetryTransientFailures: false,
   defaultTimeoutMs: 300000,
   requireApprovalBeforeRun: true,
   allowWriteActions: false,
@@ -482,6 +579,9 @@ export function buildDraftWorkflowFromPlan(params: {
       status: 'pending',
       dependencies: [...taskInput.dependencies],
       acceptanceCriteria: [...taskInput.acceptanceCriteria],
+      structuredCriteria: taskInput.structuredCriteria
+        ? taskInput.structuredCriteria.map((c) => ({ ...c }))
+        : [],
       requiresApproval,
       writeAccessRequired: taskInput.writeAccessRequired,
       assignedProviderId: taskInput.recommendedProviderId ?? null,
@@ -494,9 +594,15 @@ export function buildDraftWorkflowFromPlan(params: {
       nativeSessionId: null,
       retryCount: 0,
       maxRetries: settings.defaultMaxRetries,
+      revisionCount: 0,
+      maxRevisions: settings.defaultMaxRevisions ?? 2,
       revisionFeedback: null,
       report: null,
+      reportHistory: [],
       evaluation: null,
+      evaluationHistory: [],
+      lastFailureKind: null,
+      blockedReasonKind: null,
       error: null,
       logs: [],
       createdAt: now,
@@ -506,7 +612,7 @@ export function buildDraftWorkflowFromPlan(params: {
   });
 
   const record: WorkflowRecord = {
-    schemaVersion: 1,
+    schemaVersion: CURRENT_WORKFLOW_SCHEMA_VERSION,
     id: workflowId,
     projectId: params.projectId,
     title: validation.plan.title,
@@ -540,9 +646,113 @@ export function buildDraftWorkflowFromPlan(params: {
     updatedAt: now,
     approvedAt: null,
     completedAt: null,
+    recoveredAt: null,
   };
 
   return workflowRecordSchema.parse(record);
+}
+
+/**
+ * Migrates a persisted v1 WorkflowRecord to v2 without losing tasks, reports,
+ * evaluation records, or workflow history.
+ */
+export function migrateWorkflowRecord(raw: unknown): WorkflowRecord {
+  if (typeof raw !== 'object' || raw === null) {
+    throw new Error('Cannot migrate non-object workflow record.');
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawTasks = Array.isArray(obj.tasks) ? (obj.tasks as Array<Record<string, unknown>>) : [];
+  const taskStatusById = new Map<string, string>();
+  for (const t of rawTasks) {
+    if (typeof t.id === 'string' && typeof t.status === 'string') {
+      taskStatusById.set(t.id, t.status);
+    }
+  }
+
+  const rawSettings =
+    typeof obj.executionSettings === 'object' && obj.executionSettings !== null
+      ? (obj.executionSettings as Record<string, unknown>)
+      : {};
+
+  const migratedSettings: WorkflowExecutionSettings = {
+    maxConcurrency:
+      typeof rawSettings.maxConcurrency === 'number' ? rawSettings.maxConcurrency : 2,
+    maxConcurrentWriteTasks: 1,
+    defaultMaxRetries:
+      typeof rawSettings.defaultMaxRetries === 'number' ? rawSettings.defaultMaxRetries : 2,
+    defaultMaxRevisions:
+      typeof rawSettings.defaultMaxRevisions === 'number'
+        ? rawSettings.defaultMaxRevisions
+        : 2,
+    autoRetryTransientFailures:
+      typeof rawSettings.autoRetryTransientFailures === 'boolean'
+        ? rawSettings.autoRetryTransientFailures
+        : false,
+    defaultTimeoutMs:
+      typeof rawSettings.defaultTimeoutMs === 'number' ? rawSettings.defaultTimeoutMs : 300000,
+    requireApprovalBeforeRun:
+      typeof rawSettings.requireApprovalBeforeRun === 'boolean'
+        ? rawSettings.requireApprovalBeforeRun
+        : true,
+    allowWriteActions:
+      typeof rawSettings.allowWriteActions === 'boolean' ? rawSettings.allowWriteActions : false,
+    allowOpenCodeAutoApprove:
+      typeof rawSettings.allowOpenCodeAutoApprove === 'boolean'
+        ? rawSettings.allowOpenCodeAutoApprove
+        : false,
+  };
+
+  const migratedTasks = rawTasks.map((t) => {
+    const deps = Array.isArray(t.dependencies) ? (t.dependencies as string[]) : [];
+    const status = typeof t.status === 'string' ? t.status : 'pending';
+    let blockedReasonKind: TaskBlockedReasonKind | null =
+      typeof t.blockedReasonKind === 'string'
+        ? (t.blockedReasonKind as TaskBlockedReasonKind)
+        : null;
+    if (status === 'blocked' && !blockedReasonKind) {
+      const hasFailedOrBlockedDep = deps.some((depId) => {
+        const depStatus = taskStatusById.get(depId);
+        return depStatus === 'failed' || depStatus === 'blocked' || depStatus === 'cancelled';
+      });
+      blockedReasonKind = hasFailedOrBlockedDep ? 'dependency' : null;
+    }
+
+    return {
+      ...t,
+      structuredCriteria: Array.isArray(t.structuredCriteria) ? t.structuredCriteria : [],
+      revisionCount: typeof t.revisionCount === 'number' ? t.revisionCount : 0,
+      maxRevisions:
+        typeof t.maxRevisions === 'number'
+          ? t.maxRevisions
+          : typeof t.maxRetries === 'number'
+            ? t.maxRetries
+            : migratedSettings.defaultMaxRevisions ?? 2,
+      reportHistory: Array.isArray(t.reportHistory) ? t.reportHistory : [],
+      evaluationHistory: Array.isArray(t.evaluationHistory) ? t.evaluationHistory : [],
+      lastFailureKind: t.lastFailureKind ?? null,
+      blockedReasonKind,
+    };
+  });
+
+  const migrated = {
+    ...obj,
+    schemaVersion: CURRENT_WORKFLOW_SCHEMA_VERSION,
+    executionSettings: migratedSettings,
+    tasks: migratedTasks,
+    recoveredAt: obj.recoveredAt ?? null,
+  };
+
+  return workflowRecordSchema.parse(migrated);
+}
+
+/**
+ * Migrates an array of persisted workflow records from schemaVersion < CURRENT_WORKFLOW_SCHEMA_VERSION.
+ */
+export function migrateWorkflowList(rawData: unknown, fromVersion: number): WorkflowRecord[] {
+  if (!Array.isArray(rawData)) {
+    throw new Error(`Expected workflow array during v${fromVersion} -> v${CURRENT_WORKFLOW_SCHEMA_VERSION} migration.`);
+  }
+  return rawData.map((entry) => migrateWorkflowRecord(entry));
 }
 
 export function buildManualDraftWorkflow(params: {

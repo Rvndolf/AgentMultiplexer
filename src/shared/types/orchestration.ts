@@ -59,17 +59,97 @@ export interface AgentReport {
   createdAt: string;
 }
 
+export type AcceptanceCriterionKind =
+  | 'file_exists'
+  | 'file_modified'
+  | 'command_executed'
+  | 'test_passed'
+  | 'output_contains'
+  | 'custom';
+
+export interface AcceptanceCriterion {
+  id: string;
+  kind: AcceptanceCriterionKind;
+  description: string;
+  targetPath?: string | null;
+  expectedCommand?: string | null;
+  expectedText?: string | null;
+  required: boolean;
+}
+
+export type CriterionEvaluationStatus = 'met' | 'not_met' | 'inconclusive';
+
+export type EvaluationOutcomeClass = 'accepted' | 'rejected' | 'incomplete' | 'inconclusive';
+
+export type TaskFailureKind = 'transient' | 'permanent' | 'timeout' | 'cancelled' | 'interrupted';
+
+export type TaskBlockedReasonKind =
+  | 'dependency'
+  | 'routing'
+  | 'evaluator'
+  | 'approval'
+  | 'recovery';
+
+export type InterruptedTaskRecoveryAction =
+  | 'requeue_if_retryable'
+  | 'mark_failed'
+  | 'pause_workflow';
+
+export interface WorkflowRecoveryPolicy {
+  interruptedTaskAction: InterruptedTaskRecoveryAction;
+  autoResumeWorkflows: boolean;
+}
+
+export interface TaskRecoveryActionRecord {
+  taskId: string;
+  previousStatus: WorkflowTaskStatus;
+  newStatus: WorkflowTaskStatus;
+  action:
+    | 'requeued_fresh'
+    | 'marked_failed_budget_exhausted'
+    | 'marked_failed_policy'
+    | 'kept_awaiting_approval'
+    | 'preserved_terminal'
+    | 'preserved_waiting'
+    | 'blocked_by_dependency';
+  reason: string;
+}
+
+export interface WorkflowRecoveryReport {
+  workflowId: string;
+  projectId: string;
+  previousStatus: WorkflowStatus;
+  newStatus: WorkflowStatus;
+  reconciled: boolean;
+  resumed: boolean;
+  taskActions: TaskRecoveryActionRecord[];
+  summary: string;
+  recoveredAt: string;
+}
+
+export interface StartupRecoverySummary {
+  scannedWorkflows: number;
+  reconciledWorkflows: number;
+  resumedWorkflowIds: string[];
+  reports: WorkflowRecoveryReport[];
+}
+
 export interface TaskEvaluationCriterionResult {
+  criterionId?: string | null;
   criterion: string;
   met: boolean;
+  status?: CriterionEvaluationStatus;
   evidence: string;
 }
 
 export interface TaskEvaluationRecord {
   taskId: string;
   verdict: 'approved' | 'revision_required' | 'failed' | 'blocked';
+  outcomeClass?: EvaluationOutcomeClass;
+  attemptNumber?: number;
   summary: string;
   criteriaResults: TaskEvaluationCriterionResult[];
+  missingEvidence?: string[];
   revisionFeedback: string | null;
   evaluatedBy: CoordinatorProviderId | 'deterministic' | 'user';
   evaluatedAt: string;
@@ -85,9 +165,13 @@ export type WorkflowEventType =
   | 'workflow_completed'
   | 'workflow_failed'
   | 'workflow_cancelled'
+  | 'workflow_recovered'
   | 'task_transition'
   | 'task_assigned'
+  | 'task_evaluated'
+  | 'task_revision_requested'
   | 'task_retry'
+  | 'task_unblocked'
   | 'replan_requested';
 
 export interface WorkflowEvent {
@@ -103,6 +187,8 @@ export interface WorkflowExecutionSettings {
   maxConcurrency: number;
   maxConcurrentWriteTasks: 1;
   defaultMaxRetries: number;
+  defaultMaxRevisions?: number;
+  autoRetryTransientFailures?: boolean;
   defaultTimeoutMs: number;
   requireApprovalBeforeRun: boolean;
   allowWriteActions: boolean;
@@ -133,6 +219,7 @@ export interface OrchestratedTask {
   status: WorkflowTaskStatus;
   dependencies: string[];
   acceptanceCriteria: string[];
+  structuredCriteria?: AcceptanceCriterion[];
   requiresApproval: boolean;
   writeAccessRequired: boolean;
   assignedProviderId: ProviderId | null;
@@ -143,9 +230,15 @@ export interface OrchestratedTask {
   nativeSessionId: string | null;
   retryCount: number;
   maxRetries: number;
+  revisionCount?: number;
+  maxRevisions?: number;
   revisionFeedback: string | null;
   report: AgentReport | null;
+  reportHistory?: AgentReport[];
   evaluation: TaskEvaluationRecord | null;
+  evaluationHistory?: TaskEvaluationRecord[];
+  lastFailureKind?: TaskFailureKind | null;
+  blockedReasonKind?: TaskBlockedReasonKind | null;
   error: string | null;
   logs: TaskExecutionLogEntry[];
   createdAt: string;
@@ -154,7 +247,7 @@ export interface OrchestratedTask {
 }
 
 export interface WorkflowRecord {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   id: string;
   projectId: string;
   title: string;
@@ -173,6 +266,7 @@ export interface WorkflowRecord {
   updatedAt: string;
   approvedAt: string | null;
   completedAt: string | null;
+  recoveredAt?: string | null;
 }
 
 export interface GeneratedPlanTaskInput {
@@ -183,6 +277,7 @@ export interface GeneratedPlanTaskInput {
   priority: TaskPriority;
   dependencies: string[];
   acceptanceCriteria: string[];
+  structuredCriteria?: AcceptanceCriterion[];
   writeAccessRequired: boolean;
   recommendedProviderId?: ProviderId | null;
 }

@@ -45,8 +45,9 @@ export interface TaskDispatcher {
 }
 
 export interface TaskOutcomeEvaluation {
-  verdict: 'completed' | 'failed' | 'blocked' | 'cancelled';
+  verdict: 'completed' | 'revision_required' | 'failed' | 'blocked' | 'cancelled';
   evaluation?: TaskEvaluationRecord | null;
+  revisionFeedback?: string | null;
   error?: string | null;
 }
 

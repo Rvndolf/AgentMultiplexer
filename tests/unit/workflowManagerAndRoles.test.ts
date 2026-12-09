@@ -327,4 +327,156 @@ describe('RoleRegistry & WorkflowManager', () => {
     expect(got1?.id).toBe(wf1.id);
     expect(got2?.id).toBe(wf2.id);
   });
+
+  it('migrates persisted v1 workflow files on load, preserves report/evaluation history, and rejects future schema versions without wiping', async () => {
+    const dir = await makeTempDir();
+    const projectId = crypto.randomUUID();
+    const wfId = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const workflowsDir = path.join(dir, 'workflows');
+    await fs.mkdir(workflowsDir, { recursive: true });
+
+    const v1File = path.join(workflowsDir, `${projectId}.json`);
+    await fs.writeFile(
+      v1File,
+      JSON.stringify({
+        schemaVersion: 1,
+        data: [
+          {
+            schemaVersion: 1,
+            id: wfId,
+            projectId,
+            title: 'Persisted v1',
+            objective: 'Migrate on load',
+            status: 'running',
+            mode: 'manual',
+            coordinatorProviderId: null,
+            coordinatorModelId: null,
+            executionSettings: {
+              maxConcurrency: 2,
+              maxConcurrentWriteTasks: 1,
+              defaultMaxRetries: 2,
+              defaultTimeoutMs: 60000,
+              requireApprovalBeforeRun: true,
+              allowWriteActions: false,
+              allowOpenCodeAutoApprove: false,
+            },
+            tasks: [
+              {
+                id: 't1',
+                workflowId: wfId,
+                projectId,
+                title: 'Research',
+                description: 'Read codebase',
+                roleId: 'researcher',
+                priority: 'high',
+                status: 'ready',
+                dependencies: [],
+                acceptanceCriteria: ['Done'],
+                requiresApproval: false,
+                writeAccessRequired: false,
+                assignedProviderId: 'codex',
+                assignedAccountId: null,
+                assignmentReason: 'Test',
+                executionRunId: null,
+                associatedTerminalId: null,
+                nativeSessionId: null,
+                retryCount: 0,
+                maxRetries: 2,
+                revisionFeedback: null,
+                report: null,
+                evaluation: null,
+                error: null,
+                logs: [],
+                createdAt: now,
+                startedAt: null,
+                completedAt: null,
+              },
+            ],
+            risks: [],
+            planSummary: 'v1 summary',
+            finalReport: null,
+            history: [],
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            completedAt: null,
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const manager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const loaded = await manager.get(projectId, wfId);
+    expect(loaded?.schemaVersion).toBe(2);
+    expect(loaded?.tasks[0]?.revisionCount).toBe(0);
+
+    // Report and evaluation history preservation
+    await manager.recordTaskReport(wfId, 't1', {
+      taskId: 't1',
+      providerId: 'codex',
+      summary: 'Attempt 1',
+      filesModified: [],
+      commandsExecuted: [],
+      testResults: [],
+      unresolvedIssues: [],
+      completionStatus: 'partial',
+      exitCode: 0,
+      durationMs: 100,
+      evidence: [],
+      rawOutputExcerpt: 'Attempt 1',
+      createdAt: now,
+    });
+    await manager.recordTaskReport(wfId, 't1', {
+      taskId: 't1',
+      providerId: 'codex',
+      summary: 'Attempt 2',
+      filesModified: [],
+      commandsExecuted: [],
+      testResults: [],
+      unresolvedIssues: [],
+      completionStatus: 'reported_complete',
+      exitCode: 0,
+      durationMs: 120,
+      evidence: [],
+      rawOutputExcerpt: 'Attempt 2',
+      createdAt: now,
+    });
+
+    await manager.recordTaskEvaluation(wfId, 't1', {
+      taskId: 't1',
+      verdict: 'revision_required',
+      summary: 'Need more evidence',
+      criteriaResults: [],
+      revisionFeedback: 'Add evidence',
+      evaluatedBy: 'deterministic',
+      evaluatedAt: now,
+    });
+    const afterEval = await manager.recordTaskEvaluation(wfId, 't1', {
+      taskId: 't1',
+      verdict: 'approved',
+      summary: 'Accepted',
+      criteriaResults: [],
+      revisionFeedback: null,
+      evaluatedBy: 'deterministic',
+      evaluatedAt: now,
+    });
+
+    const taskAfter = afterEval.tasks[0]!;
+    expect(taskAfter.report?.summary).toBe('Attempt 2');
+    expect(taskAfter.reportHistory).toHaveLength(1);
+    expect(taskAfter.reportHistory?.[0]?.summary).toBe('Attempt 1');
+    expect(taskAfter.evaluation?.verdict).toBe('approved');
+    expect(taskAfter.evaluationHistory).toHaveLength(1);
+    expect(taskAfter.evaluationHistory?.[0]?.verdict).toBe('revision_required');
+
+    // Future schemaVersion must reject rather than silently wiping data
+    const futureProjectId = crypto.randomUUID();
+    const futureFile = path.join(workflowsDir, `${futureProjectId}.json`);
+    const futurePayload = JSON.stringify({ schemaVersion: 99, data: [{ id: 'keep-me' }] });
+    await fs.writeFile(futureFile, futurePayload, 'utf8');
+    await expect(manager.listByProject(futureProjectId)).rejects.toThrow(/Unsupported schemaVersion 99/);
+    expect(await fs.readFile(futureFile, 'utf8')).toBe(futurePayload);
+  });
 });

@@ -22,11 +22,13 @@ import type {
 import { AppLogger } from '../logging/logger';
 import { JsonStorageRepository } from '../persistence/jsonRepository';
 import {
+  CURRENT_WORKFLOW_SCHEMA_VERSION,
   agentReportSchema,
   assertValidTaskTransition,
   buildDraftWorkflowFromPlan,
   buildManualDraftWorkflow,
   generatedPlanSchema,
+  migrateWorkflowList,
   taskEvaluationRecordSchema,
   taskExecutionLogEntrySchema,
   validateGeneratedPlan,
@@ -105,7 +107,13 @@ export class WorkflowManager {
       return existing;
     }
     const filePath = path.join(this.workflowsDir(), `${safeId}.json`);
-    const repo = new JsonStorageRepository<WorkflowRecord[]>(filePath, workflowListSchema, () => []);
+    const repo = new JsonStorageRepository<WorkflowRecord[]>(
+      filePath,
+      workflowListSchema,
+      () => [],
+      CURRENT_WORKFLOW_SCHEMA_VERSION,
+      migrateWorkflowList,
+    );
     this.repos.set(safeId, repo);
     return repo;
   }
@@ -356,6 +364,9 @@ export class WorkflowManager {
           status: 'pending',
           dependencies: [...t.dependencies],
           acceptanceCriteria: [...t.acceptanceCriteria],
+          structuredCriteria: t.structuredCriteria
+            ? t.structuredCriteria.map((c) => ({ ...c }))
+            : [],
           requiresApproval: t.writeAccessRequired,
           writeAccessRequired: t.writeAccessRequired,
           assignedProviderId: t.recommendedProviderId ?? null,
@@ -366,9 +377,15 @@ export class WorkflowManager {
           nativeSessionId: null,
           retryCount: 0,
           maxRetries: settings.defaultMaxRetries,
+          revisionCount: 0,
+          maxRevisions: settings.defaultMaxRevisions ?? 2,
           revisionFeedback: null,
           report: null,
+          reportHistory: [],
           evaluation: null,
+          evaluationHistory: [],
+          lastFailureKind: null,
+          blockedReasonKind: null,
           error: null,
           logs: [],
           createdAt: now,
@@ -948,6 +965,9 @@ export class WorkflowManager {
       if (!task) {
         throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
       }
+      if (task.report) {
+        task.reportHistory = [...(task.reportHistory ?? []), task.report].slice(-20);
+      }
       task.report = validated;
     });
     return workflow;
@@ -964,7 +984,20 @@ export class WorkflowManager {
       if (!task) {
         throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
       }
+      if (task.evaluation) {
+        task.evaluationHistory = [...(task.evaluationHistory ?? []), task.evaluation].slice(-20);
+      }
       task.evaluation = validated;
+      this.appendEvent(
+        wf,
+        'task_evaluated',
+        `Evaluated task "${task.title}": ${validated.verdict} (${validated.evaluatedBy}).`,
+        task.id,
+        {
+          verdict: validated.verdict,
+          ...(validated.outcomeClass ? { outcomeClass: validated.outcomeClass } : {}),
+        },
+      );
     });
     return workflow;
   }

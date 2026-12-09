@@ -21,6 +21,7 @@ export class JsonStorageRepository<T> implements StorageRepository<T> {
     private readonly schema: z.ZodType<T>,
     private readonly createDefaults: () => T,
     private readonly schemaVersion = 1,
+    private readonly migrate?: (rawData: unknown, fromVersion: number) => unknown,
   ) {}
 
   async load(): Promise<T> {
@@ -35,20 +36,54 @@ export class JsonStorageRepository<T> implements StorageRepository<T> {
         'data' in parsed
       ) {
         const envelope = parsed as PersistedEnvelope<unknown>;
-        const validated = this.schema.safeParse(envelope.data);
-        if (validated.success) {
-          return validated.data;
+        const rawVersion =
+          typeof envelope.schemaVersion === 'number' ? envelope.schemaVersion : 0;
+
+        if (rawVersion > this.schemaVersion) {
+          this.logger.error('Persisted JSON has unsupported newer schemaVersion', {
+            filePath: this.filePath,
+            persistedVersion: rawVersion,
+            supportedVersion: this.schemaVersion,
+          });
+          throw new Error(
+            `Unsupported schemaVersion ${rawVersion} in ${this.filePath} (max supported: ${this.schemaVersion}).`,
+          );
         }
-        this.logger.warn('Persisted JSON failed validation; falling back to defaults', {
-          filePath: this.filePath,
-          issues: validated.error.issues.map((issue) => issue.message),
-        });
+
+        if (rawVersion < this.schemaVersion && this.migrate) {
+          const migrated = this.migrate(envelope.data, rawVersion);
+          const validatedMigrated = this.schema.safeParse(migrated);
+          if (validatedMigrated.success) {
+            await this.save(validatedMigrated.data);
+            return validatedMigrated.data;
+          }
+          this.logger.warn('Migrated JSON failed validation; falling back to defaults', {
+            filePath: this.filePath,
+            fromVersion: rawVersion,
+            issues: validatedMigrated.error.issues.map((issue) => issue.message),
+          });
+        } else {
+          const validated = this.schema.safeParse(envelope.data);
+          if (validated.success) {
+            return validated.data;
+          }
+          this.logger.warn('Persisted JSON failed validation; falling back to defaults', {
+            filePath: this.filePath,
+            issues: validated.error.issues.map((issue) => issue.message),
+          });
+        }
       }
 
       const fallback = this.createDefaults();
       await this.save(fallback);
       return fallback;
     } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith('Unsupported schemaVersion ')
+      ) {
+        throw error;
+      }
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT') {
         this.logger.warn('Failed to read persisted JSON; initializing defaults', {
