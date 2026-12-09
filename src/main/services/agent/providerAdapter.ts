@@ -2,6 +2,7 @@ import type {
   AccountAvailability,
   AccountProfile,
   DiscoveredNativeConversation,
+  EnvironmentAuthMethod,
   ProviderCapabilities,
   ProviderId,
   ProviderInfo,
@@ -17,6 +18,8 @@ export interface ProviderLaunchSpec {
 
 export interface ProviderAvailabilityResult {
   availability: AccountAvailability;
+  authMethod?: EnvironmentAuthMethod | null;
+  diagnosticWarning?: string | null;
   detail: string | null;
 }
 

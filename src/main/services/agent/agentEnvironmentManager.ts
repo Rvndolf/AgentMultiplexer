@@ -1,13 +1,18 @@
 import type {
   AccountProfile,
   AgentEnvironmentSlot,
+  EnvironmentAuthMethod,
+  EnvironmentAuthState,
+  EnvironmentTerminalState,
   ProjectMetadata,
   ProviderId,
+  TerminalSession,
 } from '@shared/types';
 import { AppLogger } from '../logging/logger';
 import type { PreferencesService } from '../persistence/preferencesService';
 import type { TerminalManager } from '../terminal/terminalManager';
 import type { AccountManager } from './accountManager';
+import type { ProviderAvailabilityResult } from './providerAdapter';
 import type { ProviderRegistry } from './providerRegistry';
 
 function defaultRoleForProvider(providerId: ProviderId): string {
@@ -21,6 +26,38 @@ function defaultRoleForProvider(providerId: ProviderId): string {
     default:
       return 'Agent';
   }
+}
+
+function mapAvailabilityToAuthState(
+  availability: ProviderAvailabilityResult['availability'],
+): EnvironmentAuthState {
+  switch (availability) {
+    case 'available':
+      return 'authenticated';
+    case 'unauthenticated':
+      return 'unauthenticated';
+    case 'rate_limited':
+      return 'rate_limited';
+    case 'error':
+      return 'check_failed';
+    case 'unknown':
+    default:
+      return 'unknown';
+  }
+}
+
+function shouldLaunchCliForAuthState(authState: EnvironmentAuthState): boolean {
+  return (
+    authState === 'authenticated' ||
+    authState === 'rate_limited' ||
+    authState === 'check_unavailable' ||
+    authState === 'unknown'
+  );
+}
+
+export interface EnsureEnvironmentsOptions {
+  forceRefresh?: boolean;
+  respawnExited?: boolean;
 }
 
 export interface AgentEnvironmentDependencies {
@@ -63,13 +100,17 @@ export class AgentEnvironmentManager {
    */
   async ensureProjectEnvironments(
     project: Pick<ProjectMetadata, 'id' | 'name' | 'rootPath'>,
+    options: EnsureEnvironmentsOptions = {},
   ): Promise<AgentEnvironmentSlot[]> {
     const inFlight = this.pendingByProject.get(project.id);
     if (inFlight) {
-      return inFlight;
+      if (!options.forceRefresh && !options.respawnExited) {
+        return inFlight;
+      }
+      await inFlight.catch(() => {});
     }
 
-    const work = this.initializeForProject(project).finally(() => {
+    const work = this.initializeForProject(project, options).finally(() => {
       if (this.pendingByProject.get(project.id) === work) {
         this.pendingByProject.delete(project.id);
       }
@@ -79,8 +120,66 @@ export class AgentEnvironmentManager {
     return work;
   }
 
+  async refreshProjectEnvironments(
+    project: Pick<ProjectMetadata, 'id' | 'name' | 'rootPath'>,
+    options: { respawnExited?: boolean } = {},
+  ): Promise<AgentEnvironmentSlot[]> {
+    return this.ensureProjectEnvironments(project, {
+      forceRefresh: true,
+      respawnExited: options.respawnExited ?? false,
+    });
+  }
+
+  /**
+   * Launches an explicit, user-triggered login terminal for a provider using its
+   * official adapter login spec. Never called automatically during init.
+   */
+  async launchProviderLogin(
+    project: Pick<ProjectMetadata, 'id' | 'name' | 'rootPath'>,
+    providerId: ProviderId,
+  ): Promise<TerminalSession> {
+    const adapter = this.deps.providerRegistry.getOrThrow(providerId);
+    const prefs = await this.deps.preferencesService.get();
+    const customPath = providerId === 'antigravity' ? prefs.antigravityCliPath : undefined;
+    const accounts = await this.deps.accountManager.list(providerId);
+    const now = new Date().toISOString();
+    const targetAccount: AccountProfile = accounts[0] ?? {
+      id: 'default',
+      providerId,
+      label: 'Default',
+      identifierHint: null,
+      authMode: 'cli-managed',
+      profilePath: null,
+      envVarKeyRef: null,
+      availability: 'unknown',
+      availabilityDetail: null,
+      lastCheckedAt: null,
+      createdAt: now,
+    };
+    const envOverrides = this.deps.accountManager.buildProcessEnvOverrides(accounts[0] ?? null);
+    const spec = await adapter.buildLoginSpec(
+      project.rootPath,
+      targetAccount,
+      envOverrides,
+      customPath,
+    );
+
+    return this.deps.terminalManager.create({
+      title: `${adapter.displayName} Login · ${project.name}`,
+      cwd: spec.cwd,
+      shell: spec.executable,
+      args: spec.args,
+      envOverrides: spec.envOverrides,
+      projectId: project.id,
+      providerId,
+      slotRole: 'login',
+      accountProfileId: accounts[0]?.id ?? null,
+    });
+  }
+
   private async initializeForProject(
     project: Pick<ProjectMetadata, 'id' | 'name' | 'rootPath'>,
+    options: EnsureEnvironmentsOptions,
   ): Promise<AgentEnvironmentSlot[]> {
     const prefs = await this.deps.preferencesService.get();
     const adapters = this.deps.providerRegistry.listAdapters();
@@ -92,12 +191,33 @@ export class AgentEnvironmentManager {
       const id = this.slotKey(project.id, adapter.providerId);
       const existing = this.slots.get(id);
 
-      if (existing && existing.terminalId) {
-        const bound = existingSessions.find((t) => t.id === existing.terminalId);
-        if (bound && (bound.status === 'running' || bound.status === 'starting')) {
-          results.push({ ...existing });
-          continue;
-        }
+      const reusable = existingSessions.find(
+        (t) =>
+          (t.status === 'running' || t.status === 'starting') &&
+          (t.id === existing?.terminalId ||
+            (t.projectId === project.id &&
+              t.providerId === adapter.providerId &&
+              t.slotRole === 'environment')),
+      );
+
+      if (
+        !options.forceRefresh &&
+        existing &&
+        reusable &&
+        existing.installState === 'installed' &&
+        existing.authState === 'authenticated'
+      ) {
+        const reused: AgentEnvironmentSlot =
+          existing.terminalId === reusable.id
+            ? { ...existing }
+            : {
+                ...existing,
+                terminalId: reusable.id,
+                terminalState: reusable.status === 'starting' ? 'starting' : 'cli_running',
+                updatedAt: new Date().toISOString(),
+              };
+        results.push(reused);
+        continue;
       }
 
       const now = new Date().toISOString();
@@ -108,14 +228,27 @@ export class AgentEnvironmentManager {
         displayName: adapter.displayName,
         defaultRoleLabel: defaultRoleForProvider(adapter.providerId),
         workingDirectory: project.rootPath,
-        terminalId: existing?.terminalId ?? null,
-        installed: existing?.installed ?? false,
+        terminalId: reusable?.id ?? existing?.terminalId ?? null,
+        version: existing?.version ?? null,
         executablePath: existing?.executablePath ?? null,
-        status: 'initializing',
-        detail: `Checking ${adapter.displayName} environment...`,
+        installState: existing?.installState ?? 'checking',
+        authState: existing?.authState ?? 'unknown',
+        authMethod: existing?.authMethod ?? null,
+        authCheckedAt: existing?.authCheckedAt ?? null,
+        terminalState: reusable
+          ? reusable.status === 'starting'
+            ? 'starting'
+            : 'cli_running'
+          : (existing?.terminalState ?? 'not_created'),
+        executionState: 'idle',
+        modelVerificationState: existing?.modelVerificationState ?? 'unverified',
+        diagnosticWarning: existing?.diagnosticWarning ?? null,
+        detail: existing?.detail ?? `Checking ${adapter.displayName} environment...`,
         updatedAt: now,
       };
-      this.emitSlot(baseSlot);
+      if (!existing) {
+        this.emitSlot(baseSlot);
+      }
 
       const customPath =
         adapter.providerId === 'antigravity' ? prefs.antigravityCliPath : undefined;
@@ -126,9 +259,11 @@ export class AgentEnvironmentManager {
       } catch (error) {
         const errored: AgentEnvironmentSlot = {
           ...baseSlot,
-          installed: false,
-          terminalId: null,
-          status: 'error',
+          version: null,
+          executablePath: null,
+          terminalId: reusable?.id ?? null,
+          installState: 'probe_error',
+          terminalState: reusable ? baseSlot.terminalState : 'not_created',
           detail: error instanceof Error ? error.message : 'CLI detection failed.',
           updatedAt: new Date().toISOString(),
         };
@@ -138,108 +273,135 @@ export class AgentEnvironmentManager {
       }
 
       if (!detected.installed) {
-        const unavailable: AgentEnvironmentSlot = {
+        const missingSlot: AgentEnvironmentSlot = {
           ...baseSlot,
-          installed: false,
+          version: null,
           executablePath: null,
           terminalId: null,
-          status: 'unavailable',
+          installState: 'missing',
+          authState: 'unknown',
+          authMethod: null,
+          terminalState: 'not_created',
+          diagnosticWarning: null,
           detail: detected.errorMessage ?? `${adapter.displayName} CLI is not installed.`,
           updatedAt: new Date().toISOString(),
         };
-        this.emitSlot(unavailable);
-        results.push({ ...unavailable });
+        this.emitSlot(missingSlot);
+        results.push({ ...missingSlot });
         continue;
       }
 
-      // Check auth cleanly when provider adapter supports verification, never crashing.
-      let authStatus: 'ready' | 'unauthenticated' = 'ready';
-      let authDetail = `${adapter.displayName} (${detected.executablePath}) ready`;
+      const accounts = await this.deps.accountManager.list(adapter.providerId);
+      const activeAccount = accounts[0] ?? null;
+      const envOverrides = this.deps.accountManager.buildProcessEnvOverrides(activeAccount);
+
+      let authState: EnvironmentAuthState = 'check_unavailable';
+      let authMethod: EnvironmentAuthMethod | null = null;
+      let authCheckedAt: string | null = null;
+      let diagnosticWarning: string | null = null;
+      let detail = `${adapter.displayName} CLI installed${detected.version ? ` (v${detected.version})` : ''}`;
 
       if (adapter.getCapabilities().supportsAvailabilityReporting) {
+        const probeAccount: AccountProfile = activeAccount ?? {
+          id: 'default',
+          providerId: adapter.providerId,
+          label: 'Default',
+          identifierHint: null,
+          authMode: 'cli-managed',
+          profilePath: null,
+          envVarKeyRef: null,
+          availability: 'unknown',
+          availabilityDetail: null,
+          lastCheckedAt: null,
+          createdAt: now,
+        };
+
         try {
-          const accounts = await this.deps.accountManager.list(adapter.providerId);
-          const probeAccount: AccountProfile = accounts[0] ?? {
-            id: 'default',
-            providerId: adapter.providerId,
-            label: 'Default',
-            identifierHint: null,
-            authMode: 'cli-managed',
-            profilePath: null,
-            envVarKeyRef: null,
-            availability: 'unknown',
-            availabilityDetail: null,
-            lastCheckedAt: null,
-            createdAt: now,
-          };
-          const envOverrides = this.deps.accountManager.buildProcessEnvOverrides(
-            accounts[0] ?? null,
-          );
           const availability = await adapter.checkAccountStatus(
             probeAccount,
             envOverrides,
             customPath,
           );
-          if (availability.availability === 'unauthenticated') {
-            authStatus = 'unauthenticated';
-            authDetail = availability.detail ?? `${adapter.displayName} requires authentication.`;
-          } else if (availability.availability === 'rate_limited') {
-            authDetail = availability.detail ?? authDetail;
-          }
+          authCheckedAt = new Date().toISOString();
+          authState = mapAvailabilityToAuthState(availability.availability);
+          authMethod = availability.authMethod ?? null;
+          diagnosticWarning = availability.diagnosticWarning ?? null;
+          detail = availability.detail ?? detail;
         } catch (error) {
-          this.logger.warn('Non-fatal auth probe error during environment init', {
+          authCheckedAt = new Date().toISOString();
+          authState = 'check_failed';
+          detail = error instanceof Error ? error.message : 'Authentication status check failed.';
+          this.logger.warn('Auth probe threw during environment init', {
             providerId: adapter.providerId,
-            error: error instanceof Error ? error.message : String(error),
+            error: detail,
           });
         }
       }
-
-      // Reuse any running terminal already owned by (project.id, adapter.providerId).
-      const reusable = existingSessions.find(
-        (t) =>
-          t.projectId === project.id &&
-          t.providerId === adapter.providerId &&
-          (t.status === 'running' || t.status === 'starting'),
-      );
 
       let terminalId = reusable?.id ?? null;
-      if (!terminalId) {
+      let terminalState: EnvironmentTerminalState = reusable
+        ? reusable.status === 'starting'
+          ? 'starting'
+          : 'cli_running'
+        : 'not_created';
+
+      const wasIntentionallyClosed =
+        !reusable &&
+        existing &&
+        (existing.terminalState === 'exited' || existing.terminalState === 'error') &&
+        !options.respawnExited;
+
+      if (!terminalId && !wasIntentionallyClosed && shouldLaunchCliForAuthState(authState)) {
         try {
+          const spec = await adapter.buildLaunchSpec({
+            workingDirectory: project.rootPath,
+            account: activeAccount,
+            accountEnvOverrides: envOverrides,
+            customExecutablePath: customPath,
+          });
           const session = await this.deps.terminalManager.create({
             title: `${adapter.displayName} · ${project.name}`,
-            cwd: project.rootPath,
+            cwd: spec.cwd,
+            shell: spec.executable,
+            args: spec.args,
+            envOverrides: spec.envOverrides,
             projectId: project.id,
             providerId: adapter.providerId,
+            slotRole: 'environment',
+            accountProfileId: activeAccount?.id ?? null,
           });
           terminalId = session.id;
+          terminalState = session.status === 'starting' ? 'starting' : 'cli_running';
         } catch (error) {
-          const spawnFailed: AgentEnvironmentSlot = {
-            ...baseSlot,
-            installed: true,
-            executablePath: detected.executablePath,
-            terminalId: null,
-            status: 'error',
-            detail:
-              error instanceof Error ? error.message : 'Failed to initialize environment shell.',
-            updatedAt: new Date().toISOString(),
-          };
-          this.emitSlot(spawnFailed);
-          results.push({ ...spawnFailed });
-          continue;
+          terminalId = null;
+          terminalState = 'error';
+          detail =
+            error instanceof Error
+              ? error.message
+              : `Failed to launch ${adapter.displayName} CLI.`;
         }
+      } else if (!terminalId && wasIntentionallyClosed) {
+        terminalState = existing.terminalState;
       }
 
-      const readySlot: AgentEnvironmentSlot = {
+      const finalSlot: AgentEnvironmentSlot = {
         ...baseSlot,
-        installed: true,
+        version: detected.version,
         executablePath: detected.executablePath,
         terminalId,
-        status: authStatus,
-        detail: authDetail,
+        installState: 'installed',
+        authState,
+        authMethod,
+        authCheckedAt,
+        terminalState,
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        diagnosticWarning,
+        detail,
         updatedAt: new Date().toISOString(),
       };
-      this.emitSlot(readySlot);
-      results.push({ ...readySlot });
+      this.emitSlot(finalSlot);
+      results.push({ ...finalSlot });
     }
 
     return results;
@@ -253,8 +415,9 @@ export class AgentEnvironmentManager {
       const next: AgentEnvironmentSlot = {
         ...slot,
         terminalId: null,
-        status: exitCode === 0 ? 'stopped' : 'error',
-        detail: `Environment process exited (code ${exitCode}).`,
+        terminalState: exitCode === 0 ? 'exited' : 'error',
+        executionState: 'idle',
+        detail: `${slot.displayName} CLI process exited (code ${exitCode}).`,
         updatedAt: new Date().toISOString(),
       };
       this.slots.set(id, next);

@@ -217,6 +217,12 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
       ensureProject(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>> {
         return ipcRenderer.invoke(IPC_CHANNELS.ENV_ENSURE_PROJECT, projectId);
       },
+      refreshProject(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ENV_REFRESH_PROJECT, projectId);
+      },
+      launchLogin(request: { projectId: string; providerId: ProviderId }): Promise<IpcResult<TerminalSession>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ENV_LAUNCH_LOGIN, request);
+      },
       list(projectId?: string): Promise<IpcResult<AgentEnvironmentSlot[]>> {
         return ipcRenderer.invoke(IPC_CHANNELS.ENV_LIST, projectId);
       },

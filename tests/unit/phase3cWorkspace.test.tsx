@@ -110,8 +110,11 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
   let sessions: TerminalSession[];
   let submitPromptSpy: ReturnType<typeof vi.fn>;
   let ensureEnvSpy: ReturnType<typeof vi.fn>;
+  let refreshEnvSpy: ReturnType<typeof vi.fn>;
+  let launchLoginSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    window.localStorage.clear();
     mockTerms.clear();
     nextId = 0;
 
@@ -145,10 +148,17 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
         defaultRoleLabel: 'Builder',
         workingDirectory: project.rootPath,
         terminalId: 'term-agy-1',
-        installed: true,
+        version: '1.5.27',
         executablePath: '/opt/homebrew/bin/agy',
-        status: 'ready',
-        detail: 'Ready',
+        installState: 'installed',
+        authState: 'authenticated',
+        authMethod: 'cli_managed',
+        authCheckedAt: '2026-12-07T00:00:00.000Z',
+        terminalState: 'cli_running',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        diagnosticWarning: null,
+        detail: 'Antigravity authentication verified.',
         updatedAt: '2026-12-07T00:00:00.000Z',
       },
       {
@@ -159,10 +169,17 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
         defaultRoleLabel: 'Researcher',
         workingDirectory: project.rootPath,
         terminalId: null,
-        installed: false,
-        executablePath: null,
-        status: 'unavailable',
-        detail: 'Codex CLI not installed',
+        version: '0.174.0',
+        executablePath: '/opt/homebrew/bin/codex',
+        installState: 'installed',
+        authState: 'unauthenticated',
+        authMethod: null,
+        authCheckedAt: '2026-12-07T00:00:00.000Z',
+        terminalState: 'not_created',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        diagnosticWarning: null,
+        detail: 'Codex CLI is not logged in.',
         updatedAt: '2026-12-07T00:00:00.000Z',
       },
     ];
@@ -224,6 +241,7 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
       openTabs: [],
       activeTabId: null,
       sidebarTab: 'files',
+      isWorkspaceExplorerCollapsed: false,
       isBottomTerminalOpen: false,
       workspaceTerminalHeight: 260,
       isLoading: false,
@@ -260,12 +278,37 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
     });
     useChatStore.setState({
       threadsByProject: {},
+      isHistoryCollapsed: true,
       isLoading: false,
       isSubmitting: false,
       error: null,
     });
 
     ensureEnvSpy = vi.fn(async () => ({ ok: true as const, data: [...slots] }));
+    refreshEnvSpy = vi.fn(async () => ({ ok: true as const, data: [...slots] }));
+    launchLoginSpy = vi.fn(async ({ providerId }) => {
+      const loginSession: TerminalSession = {
+        id: `term-login-${providerId}`,
+        title: `Codex CLI Login · ${project.name}`,
+        cwd: project.rootPath,
+        shell: '/opt/homebrew/bin/codex',
+        pid: 4200,
+        cols: 80,
+        rows: 24,
+        status: 'running',
+        exitCode: null,
+        exitSignal: null,
+        projectId: project.id,
+        providerId,
+        slotRole: 'login',
+        accountProfileId: null,
+        conversationId: null,
+        createdAt: '2026-12-07T00:00:00.000Z',
+        lastActiveAt: '2026-12-07T00:00:00.000Z',
+      };
+      sessions.push(loginSession);
+      return { ok: true as const, data: loginSession };
+    });
     submitPromptSpy = vi.fn(async ({ prompt }) => {
       const now = new Date().toISOString();
       const userMsg = {
@@ -286,8 +329,10 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
         role: 'agent' as const,
         authorLabel: 'Workspace Coordinator',
         providerId: null,
-        status: 'completed' as const,
+        status: 'needs_input' as const,
         content: `Recorded prompt for ${project.name}`,
+        detail: 'Login required — Codex CLI: run `codex login`.',
+        unauthenticatedProviders: ['codex'],
         createdAt: now,
       };
       thread = {
@@ -367,6 +412,8 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
       },
       environments: {
         ensureProject: ensureEnvSpy as unknown as NonNullable<AgentMultiplexerApi['environments']>['ensureProject'],
+        refreshProject: refreshEnvSpy as unknown as NonNullable<AgentMultiplexerApi['environments']>['refreshProject'],
+        launchLogin: launchLoginSpy as unknown as NonNullable<AgentMultiplexerApi['environments']>['launchLogin'],
         list: vi.fn(async () => ({ ok: true as const, data: [...slots] })),
         onUpdated: () => () => {},
       },
@@ -404,18 +451,30 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
     window.agentMultiplexer = bridge;
   });
 
-  it('displays Agent Chatbox and Activity Overlay by default while keeping Developer Terminals hidden and alive', async () => {
-    render(<App />);
+  it('displays Agent Chatbox with collapsible Chat History, Activity Overlay, explicit Login/Refresh, and persistent Developer Terminals', async () => {
+    const { unmount } = render(<App />);
 
     await waitFor(() => {
       expect(ensureEnvSpy).toHaveBeenCalledWith(project.id);
     });
 
-    // Chatbox is primary Workspace surface; Dev Terminals closed by default
+    // Chatbox is primary Workspace surface; Chat History & Dev Terminals collapsed by default
     expect(screen.getByLabelText('Workspace agent chatbox')).toBeInTheDocument();
+    expect(useChatStore.getState().isHistoryCollapsed).toBe(true);
+    expect(screen.queryByLabelText('Workspace chat history')).not.toBeInTheDocument();
     expect(useProjectStore.getState().isBottomTerminalOpen).toBe(false);
     expect(mockTerms.size).toBe(1);
     expect(mockTerms.get(1)?.disposed).toBe(false);
+
+    // Toggle Chat History sidebar open and verify persistence in localStorage
+    fireEvent.click(screen.getByLabelText('Toggle chat history'));
+    expect(useChatStore.getState().isHistoryCollapsed).toBe(false);
+    expect(screen.getByLabelText('Workspace chat history')).toBeInTheDocument();
+    expect(window.localStorage.getItem('agentmux.chatHistoryCollapsed')).toBe('false');
+
+    // Toggle Project Explorer collapsible control
+    fireEvent.click(screen.getByLabelText('Toggle project explorer'));
+    expect(useProjectStore.getState().isWorkspaceExplorerCollapsed).toBe(true);
 
     // Activity overlay renders compactly in upper-right and expands cleanly
     expect(screen.getByText('1 agent working')).toBeInTheDocument();
@@ -424,7 +483,7 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
     expect(screen.getByText('Implementing authentication module')).toBeInTheDocument();
     expect(screen.getByText('Codex CLI not installed')).toBeInTheDocument();
 
-    // Submit multiline prompt via chatbox
+    // Submit multiline prompt via chatbox -> shows explicit Login button (never auto-launched)
     const input = screen.getByLabelText('Workspace chat prompt');
     fireEvent.change(input, { target: { value: 'Line 1\nLine 2 task request' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
@@ -437,16 +496,39 @@ describe('Phase 3C Workspace Chatbox, Activity Overlay & Background Terminals', 
       });
     });
     expect(screen.getByText(`Recorded prompt for ${project.name}`)).toBeInTheDocument();
+    expect(launchLoginSpy).not.toHaveBeenCalled();
 
-    // Clicking Logs in Activity Overlay opens Dev Terminals drawer without recreating xterm
-    fireEvent.click(screen.getByLabelText('Inspect Antigravity terminal'));
+    // User-triggered Login opens login terminal in Dev Terminals
+    fireEvent.click(screen.getByRole('button', { name: /Login Codex CLI/ }));
+    await waitFor(() => {
+      expect(launchLoginSpy).toHaveBeenCalledWith({
+        projectId: project.id,
+        providerId: 'codex',
+      });
+    });
     expect(useProjectStore.getState().isBottomTerminalOpen).toBe(true);
-    expect(mockTerms.size).toBe(1);
-    expect(mockTerms.get(1)?.disposed).toBe(false);
+
+    // Refresh provider status triggers refreshProject
+    fireEvent.click(screen.getByLabelText('Refresh provider status'));
+    await waitFor(() => {
+      expect(refreshEnvSpy).toHaveBeenCalledWith(project.id);
+    });
 
     // Collapsing Dev Terminals hides drawer without disposing xterm
     fireEvent.click(screen.getByRole('button', { name: /Hide Dev Terminals/ }));
     expect(useProjectStore.getState().isBottomTerminalOpen).toBe(false);
     expect(mockTerms.get(1)?.disposed).toBe(false);
+
+    // Clicking Logs in Activity Overlay reopens Dev Terminals without recreating first xterm
+    fireEvent.click(screen.getByLabelText('Inspect Antigravity terminal'));
+    expect(useProjectStore.getState().isBottomTerminalOpen).toBe(true);
+    expect(mockTerms.get(1)?.disposed).toBe(false);
+
+    // Unmount and remount preserves persisted Chat History open state
+    unmount();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Workspace chat history')).toBeInTheDocument();
+    });
   });
 });

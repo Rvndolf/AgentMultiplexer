@@ -19,6 +19,7 @@ export interface ChatMessage {
   status: ChatMessageStatus;
   content: string;
   detail?: string | null;
+  unauthenticatedProviders?: ProviderId[];
   createdAt: string;
 }
 

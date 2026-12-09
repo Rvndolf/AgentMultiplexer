@@ -111,7 +111,12 @@ export class AntigravityAdapter implements ProviderAdapter {
   ): Promise<ProviderAvailabilityResult> {
     const info = await this.detectCli(customPath);
     if (!info.installed || !info.executablePath) {
-      return { availability: 'error', detail: info.errorMessage ?? 'agy CLI not installed.' };
+      return {
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: info.errorMessage ?? 'agy CLI not installed.',
+      };
     }
 
     const probe = await runCliProbe(
@@ -123,17 +128,34 @@ export class AntigravityAdapter implements ProviderAdapter {
     const combined = `${probe.stdout}\n${probe.stderr}`.toLowerCase();
     if (!probe.ok) {
       if (combined.includes('login') || combined.includes('auth') || combined.includes('unauthenticated')) {
-        return { availability: 'unauthenticated', detail: 'Antigravity authentication required.' };
+        return {
+          availability: 'unauthenticated',
+          authMethod: null,
+          diagnosticWarning: null,
+          detail: 'Antigravity authentication required. Run `agy acp --login`.',
+        };
       }
       if (combined.includes('quota') || combined.includes('limit') || combined.includes('429')) {
-        return { availability: 'rate_limited', detail: 'Antigravity quota/rate limit reported by CLI.' };
+        return {
+          availability: 'rate_limited',
+          authMethod: 'cli_managed',
+          diagnosticWarning: null,
+          detail: 'Antigravity quota/rate limit reported by CLI.',
+        };
       }
-      return { availability: 'unknown', detail: probe.stderr.trim() || 'Usage status unavailable.' };
+      return {
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: probe.stderr.trim() || `Antigravity status check failed (exit ${probe.exitCode}).`,
+      };
     }
 
     return {
       availability: 'available',
-      detail: 'Authenticated CLI responded normally.',
+      authMethod: 'cli_managed',
+      diagnosticWarning: null,
+      detail: 'Antigravity authentication verified.',
     };
   }
 

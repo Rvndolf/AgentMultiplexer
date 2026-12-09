@@ -135,7 +135,6 @@ async function bootstrap(): Promise<void> {
     );
     if (activeProject) {
       projectWatcherService.watchProject(activeProject.id, activeProject.rootPath);
-      void agentEnvironmentManager.ensureProjectEnvironments(activeProject);
     }
   }
 

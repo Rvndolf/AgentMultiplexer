@@ -51,6 +51,8 @@ export const IPC_CHANNELS = {
 
   // Agent Environments, Activity & Chat (Phase 3C)
   ENV_ENSURE_PROJECT: 'env:ensure-project',
+  ENV_REFRESH_PROJECT: 'env:refresh-project',
+  ENV_LAUNCH_LOGIN: 'env:launch-login',
   ENV_LIST: 'env:list',
   ENV_UPDATED: 'env:updated',
   ACTIVITY_LIST: 'activity:list',

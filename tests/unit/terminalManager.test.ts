@@ -10,6 +10,7 @@ import type {
 import { PreferencesService } from '@main/services/persistence/preferencesService';
 import {
   TerminalManager,
+  resolvePtySpawnCommand,
   type PtyProcessHandle,
   type PtySpawnFn,
 } from '@main/services/terminal/terminalManager';
@@ -219,5 +220,16 @@ describe('TerminalManager', () => {
     expect(signals).toContainEqual({ pid: 3002, signal: 'SIGTERM' });
     expect(signals).toContainEqual({ pid: 3002, signal: 'SIGKILL' });
     expect(signals).not.toContainEqual({ pid: 3001, signal: 'SIGKILL' });
+  });
+
+  it('wraps Windows .cmd/.bat CLI executables via cmd.exe while preserving POSIX binaries', () => {
+    expect(resolvePtySpawnCommand('C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd', [], 'win32')).toEqual({
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd'],
+    });
+    expect(resolvePtySpawnCommand('/opt/homebrew/bin/codex', [], 'darwin')).toEqual({
+      file: '/opt/homebrew/bin/codex',
+      args: [],
+    });
   });
 });

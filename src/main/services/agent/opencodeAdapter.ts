@@ -7,6 +7,7 @@ import type {
 import { resolveExecutable, runCliProbe } from '../../platform/executableResolver';
 import {
   extractVersionString,
+  stripAnsi,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
   type ProviderBuildLaunchInput,
@@ -24,7 +25,7 @@ const OPENCODE_CAPABILITIES: ProviderCapabilities = {
   supportsCrossAccountResume: 'unknown',
   supportsMcpConfig: true,
   supportsModelSelection: true,
-  supportsAvailabilityReporting: false,
+  supportsAvailabilityReporting: true,
 };
 
 export function parseOpenCodeSessionListJson(raw: string): DiscoveredNativeConversation[] {
@@ -129,7 +130,12 @@ export class OpenCodeAdapter implements ProviderAdapter {
   ): Promise<ProviderAvailabilityResult> {
     const info = await this.detectCli(customPath);
     if (!info.installed || !info.executablePath) {
-      return { availability: 'error', detail: info.errorMessage ?? 'opencode CLI not installed.' };
+      return {
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: info.errorMessage ?? 'opencode CLI not installed.',
+      };
     }
 
     const probe = await runCliProbe(
@@ -138,18 +144,47 @@ export class OpenCodeAdapter implements ProviderAdapter {
       { env: { ...process.env, ...envOverrides } as Record<string, string> },
     );
 
-    if (!probe.ok) {
-      return { availability: 'unknown', detail: probe.stderr.trim() || 'Auth status unavailable.' };
+    const text = stripAnsi(`${probe.stdout}\n${probe.stderr}`).trim();
+    const lower = text.toLowerCase();
+
+    if (
+      lower.includes('no credentials') ||
+      lower.includes('no authenticated') ||
+      lower.includes('not logged in') ||
+      lower.includes('0 credentials') ||
+      lower.includes('0 integrations')
+    ) {
+      return {
+        availability: 'unauthenticated',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: 'No OpenCode credentials configured. Run `opencode auth login`.',
+      };
     }
 
-    const text = probe.stdout.trim();
-    if (!text || text.toLowerCase().includes('no credentials') || text.toLowerCase().includes('0 ')) {
-      return { availability: 'unauthenticated', detail: 'No OpenCode credentials configured for this profile.' };
+    if (!probe.ok) {
+      return {
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: text || `OpenCode auth check failed (exit ${probe.exitCode}).`,
+      };
+    }
+
+    if (!text) {
+      return {
+        availability: 'unauthenticated',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: 'No OpenCode credentials configured. Run `opencode auth login`.',
+      };
     }
 
     return {
       availability: 'available',
-      detail: 'OpenCode auth list succeeded.',
+      authMethod: 'cli_managed',
+      diagnosticWarning: null,
+      detail: 'OpenCode credentials verified.',
     };
   }
 

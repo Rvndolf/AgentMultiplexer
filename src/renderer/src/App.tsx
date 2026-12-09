@@ -222,7 +222,7 @@ export function App() {
                   showFullTerminals
                     ? 'hidden'
                     : activeSection === 'workspace'
-                      ? 'min-h-0 flex-1 overflow-hidden p-5 pb-3'
+                      ? 'min-h-0 flex-1 overflow-hidden p-3 pb-2'
                       : 'min-h-0 flex-1 overflow-y-auto p-5'
                 }
               >
@@ -321,6 +321,11 @@ export function App() {
                 <TerminalWorkspace
                   preferences={preferences}
                   activeProject={activeProject}
+                  scopeProjectId={
+                    showWorkspaceTerminalDrawer && !showFullTerminals
+                      ? (activeProject?.id ?? null)
+                      : null
+                  }
                   projects={projects}
                   providers={providers}
                   accounts={accounts}

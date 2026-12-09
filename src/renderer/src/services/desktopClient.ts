@@ -344,6 +344,22 @@ export const desktopClient = {
       return unwrapResult(await envBridge.ensureProject(projectId));
     },
 
+    async refreshProject(projectId: string): Promise<AgentEnvironmentSlot[]> {
+      const envBridge = getBridge().environments;
+      if (!envBridge?.refreshProject) {
+        return envBridge ? unwrapResult(await envBridge.ensureProject(projectId)) : [];
+      }
+      return unwrapResult(await envBridge.refreshProject(projectId));
+    },
+
+    async launchLogin(projectId: string, providerId: ProviderId): Promise<TerminalSession> {
+      const envBridge = getBridge().environments;
+      if (!envBridge?.launchLogin) {
+        throw new Error('Environment login IPC bridge is unavailable.');
+      }
+      return unwrapResult(await envBridge.launchLogin({ projectId, providerId }));
+    },
+
     async list(projectId?: string): Promise<AgentEnvironmentSlot[]> {
       const envBridge = getBridge().environments;
       if (!envBridge) {

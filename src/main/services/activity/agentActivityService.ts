@@ -8,44 +8,92 @@ import { AppLogger } from '../logging/logger';
 
 function mapSlotStatusToActivity(
   slot: AgentEnvironmentSlot,
-): { status: AgentActivityState; summary: string } {
-  switch (slot.status) {
-    case 'initializing':
-      return {
-        status: 'waiting',
-        summary: `Initializing ${slot.displayName} environment`,
-      };
-    case 'running':
-      return {
-        status: 'working',
-        summary: `${slot.displayName} active in workspace`,
-      };
-    case 'ready':
-      return {
-        status: 'waiting',
-        summary: `Ready in workspace (${slot.defaultRoleLabel})`,
-      };
-    case 'unavailable':
-      return {
-        status: 'error',
-        summary: `${slot.displayName} CLI not installed`,
-      };
-    case 'unauthenticated':
-      return {
-        status: 'waiting',
-        summary: `${slot.displayName} authentication required`,
-      };
-    case 'error':
-      return {
-        status: 'error',
-        summary: slot.detail ?? `${slot.displayName} environment error`,
-      };
-    case 'stopped':
-      return {
-        status: 'completed',
-        summary: 'Environment process stopped',
-      };
+): { status: AgentActivityState; summary: string; detail: string | null } {
+  if (slot.installState === 'checking') {
+    return {
+      status: 'waiting',
+      summary: `Checking ${slot.displayName} environment`,
+      detail: null,
+    };
   }
+  if (slot.installState === 'missing') {
+    return {
+      status: 'error',
+      summary: `${slot.displayName} CLI not installed`,
+      detail: 'Install CLI to enable this workspace role',
+    };
+  }
+  if (slot.installState === 'probe_error') {
+    return {
+      status: 'error',
+      summary: `${slot.displayName} CLI check error`,
+      detail: slot.detail,
+    };
+  }
+  if (slot.executionState === 'executing_task') {
+    return {
+      status: 'working',
+      summary: `${slot.displayName} executing task`,
+      detail: slot.detail,
+    };
+  }
+  if (slot.authState === 'unauthenticated') {
+    return {
+      status: 'waiting',
+      summary: `${slot.displayName} authentication required`,
+      detail: slot.detail,
+    };
+  }
+  if (slot.authState === 'check_failed') {
+    return {
+      status: 'error',
+      summary: `${slot.displayName} auth check failed`,
+      detail: slot.detail,
+    };
+  }
+  if (slot.terminalState === 'error') {
+    return {
+      status: 'error',
+      summary: slot.detail ?? `${slot.displayName} CLI error`,
+      detail: slot.diagnosticWarning ?? null,
+    };
+  }
+  if (slot.terminalState === 'exited') {
+    return {
+      status: 'completed',
+      summary: `${slot.displayName} CLI session exited`,
+      detail: slot.diagnosticWarning ?? null,
+    };
+  }
+  if (slot.terminalState === 'starting') {
+    return {
+      status: 'waiting',
+      summary: `Starting ${slot.displayName} CLI`,
+      detail: null,
+    };
+  }
+  if (slot.terminalState === 'cli_running' || slot.terminalState === 'shell_running') {
+    const authTag =
+      slot.authState === 'authenticated'
+        ? slot.authMethod === 'chatgpt'
+          ? 'Authenticated (ChatGPT)'
+          : slot.authMethod === 'api_key'
+            ? 'Authenticated (API key)'
+            : 'Authenticated'
+        : slot.authState === 'check_unavailable'
+          ? 'Auth check unavailable'
+          : 'Auth unverified';
+    return {
+      status: 'waiting',
+      summary: `CLI idle at prompt (${slot.defaultRoleLabel})`,
+      detail: `${authTag} · Model unverified`,
+    };
+  }
+  return {
+    status: 'waiting',
+    summary: `Installed (${slot.defaultRoleLabel}) · terminal not started`,
+    detail: slot.diagnosticWarning ?? slot.detail,
+  };
 }
 
 /**
@@ -86,7 +134,7 @@ export class AgentActivityService {
       roleLabel: slot.defaultRoleLabel,
       taskSummary: mapped.summary,
       status: mapped.status,
-      detail: slot.detail,
+      detail: mapped.detail,
       terminalId: slot.terminalId,
       updatedAt: slot.updatedAt,
     };

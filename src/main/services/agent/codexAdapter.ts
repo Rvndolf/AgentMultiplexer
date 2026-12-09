@@ -3,9 +3,10 @@ import type {
   ProviderCapabilities,
   ProviderInfo,
 } from '@shared/types';
-import { resolveExecutable, runCliProbe } from '../../platform/executableResolver';
+import { resolveExecutable, runCliProbe, type CliProbeResult } from '../../platform/executableResolver';
 import {
   extractVersionString,
+  stripAnsi,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
   type ProviderBuildLaunchInput,
@@ -38,6 +39,77 @@ const CODEX_CAPABILITIES: ProviderCapabilities = {
   supportsModelSelection: true,
   supportsAvailabilityReporting: true,
 };
+
+const CODEX_BACKGROUND_SERVER_WARNING_PATTERN =
+  /running without the shared background server|gcp sign-in requires embedded mode|shared background server/i;
+
+export function parseCodexLoginStatusProbe(probe: CliProbeResult): ProviderAvailabilityResult {
+  const allLines = `${stripAnsi(probe.stdout)}\n${stripAnsi(probe.stderr)}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const warningLines: string[] = [];
+  const statusLines: string[] = [];
+
+  for (const line of allLines) {
+    if (CODEX_BACKGROUND_SERVER_WARNING_PATTERN.test(line)) {
+      warningLines.push(line);
+    } else {
+      statusLines.push(line);
+    }
+  }
+
+  const diagnosticWarning = warningLines.length > 0 ? warningLines.join(' ') : null;
+  const statusText = statusLines.join(' ').trim();
+  const lower = statusText.toLowerCase();
+
+  // Check explicit negative markers first so "not logged in" never matches "logged in".
+  if (
+    lower.includes('not logged in') ||
+    lower.includes('logged out') ||
+    lower.includes('login required') ||
+    lower.includes('no credentials')
+  ) {
+    return {
+      availability: 'unauthenticated',
+      authMethod: null,
+      diagnosticWarning,
+      detail: 'Codex CLI is not logged in. Run `codex login` via official CLI flow.',
+    };
+  }
+
+  if (lower.includes('logged in')) {
+    const authMethod = lower.includes('chatgpt')
+      ? 'chatgpt'
+      : lower.includes('api key') || lower.includes('openai_api_key') || lower.includes('codex_api_key')
+        ? 'api_key'
+        : 'cli_managed';
+
+    return {
+      availability: 'available',
+      authMethod,
+      diagnosticWarning,
+      detail: statusText || 'Codex CLI authentication verified via `codex login status`.',
+    };
+  }
+
+  if (!probe.ok) {
+    return {
+      availability: 'error',
+      authMethod: null,
+      diagnosticWarning,
+      detail: statusText || diagnosticWarning || `Codex login status check failed (exit ${probe.exitCode}).`,
+    };
+  }
+
+  return {
+    availability: 'unknown',
+    authMethod: null,
+    diagnosticWarning,
+    detail: statusText || 'Unable to confirm Codex login status.',
+  };
+}
 
 export class CodexAdapter implements ProviderAdapter {
   readonly providerId = 'codex' as const;
@@ -87,7 +159,12 @@ export class CodexAdapter implements ProviderAdapter {
   ): Promise<ProviderAvailabilityResult> {
     const info = await this.detectCli(customPath);
     if (!info.installed || !info.executablePath) {
-      return { availability: 'error', detail: info.errorMessage ?? 'Codex CLI is not installed.' };
+      return {
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: info.errorMessage ?? 'Codex CLI is not installed.',
+      };
     }
 
     const probe = await runCliProbe(
@@ -96,29 +173,7 @@ export class CodexAdapter implements ProviderAdapter {
       { env: { ...process.env, ...envOverrides } as Record<string, string> },
     );
 
-    const combined = `${probe.stdout}\n${probe.stderr}`.toLowerCase();
-    if (!probe.ok || combined.includes('not logged in') || combined.includes('logged out')) {
-      return {
-        availability: 'unauthenticated',
-        detail: 'Codex CLI is not logged in. Run `codex login` via official CLI flow.',
-      };
-    }
-
-    if (
-      combined.includes('logged in') ||
-      combined.includes('chatgpt') ||
-      combined.includes('api key')
-    ) {
-      return {
-        availability: 'available',
-        detail: probe.stdout.trim() || 'Codex CLI authentication verified via `codex login status`.',
-      };
-    }
-
-    return {
-      availability: 'unknown',
-      detail: probe.stdout.trim() || probe.stderr.trim() || 'Unable to confirm Codex login status.',
-    };
+    return parseCodexLoginStatusProbe(probe);
   }
 
   async buildLoginSpec(

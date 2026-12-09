@@ -39,7 +39,16 @@ export type WorkspaceViewerTab =
     };
 
 const TERMINAL_HEIGHT_STORAGE_KEY = 'agentmux.workspaceTerminalHeight';
+const EXPLORER_COLLAPSED_STORAGE_KEY = 'agentmux.workspaceExplorerCollapsed';
 const DEFAULT_TERMINAL_HEIGHT = 260;
+
+function readInitialExplorerCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(EXPLORER_COLLAPSED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 function readInitialTerminalHeight(): number {
   try {
@@ -79,6 +88,7 @@ interface ProjectStoreState {
   openTabs: WorkspaceViewerTab[];
   activeTabId: string | null;
   sidebarTab: 'files' | 'git';
+  isWorkspaceExplorerCollapsed: boolean;
   isBottomTerminalOpen: boolean;
   workspaceTerminalHeight: number;
   isLoading: boolean;
@@ -86,6 +96,7 @@ interface ProjectStoreState {
 
   clearError: () => void;
   setSidebarTab: (tab: 'files' | 'git') => void;
+  toggleWorkspaceExplorerCollapsed: () => void;
   toggleBottomTerminal: () => void;
   setBottomTerminalOpen: (open: boolean) => void;
   setWorkspaceTerminalHeight: (heightPx: number) => void;
@@ -121,6 +132,7 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   openTabs: [],
   activeTabId: null,
   sidebarTab: 'files',
+  isWorkspaceExplorerCollapsed: readInitialExplorerCollapsed(),
   isBottomTerminalOpen: false,
   workspaceTerminalHeight: readInitialTerminalHeight(),
   isLoading: false,
@@ -129,6 +141,17 @@ export const useProjectStore = create<ProjectStoreState>((set, get) => ({
   clearError: () => set({ error: null }),
 
   setSidebarTab: (tab) => set({ sidebarTab: tab }),
+
+  toggleWorkspaceExplorerCollapsed: () =>
+    set((state) => {
+      const next = !state.isWorkspaceExplorerCollapsed;
+      try {
+        window.localStorage.setItem(EXPLORER_COLLAPSED_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore unavailable storage
+      }
+      return { isWorkspaceExplorerCollapsed: next };
+    }),
 
   toggleBottomTerminal: () =>
     set((state) => ({ isBottomTerminalOpen: !state.isBottomTerminalOpen })),

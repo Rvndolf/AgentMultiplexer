@@ -4,14 +4,17 @@ import {
   FolderOpen,
   GitCompare,
   PanelBottom,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Terminal as TerminalIcon,
   X,
 } from 'lucide-react';
-import type { FileTreeNode } from '@shared/types';
+import type { FileTreeNode, ProviderId } from '@shared/types';
 import { useActivityStore } from '../../stores/useActivityStore';
 import { useChatStore } from '../../stores/useChatStore';
 import { useProjectStore, type WorkspaceViewerTab } from '../../stores/useProjectStore';
+import { useTerminalStore } from '../../stores/useTerminalStore';
 import { AgentActivityOverlay } from '../activity/AgentActivityOverlay';
 import { ChatWorkspacePanel } from '../chat/ChatWorkspacePanel';
 import { CodeViewer } from './CodeViewer';
@@ -40,10 +43,12 @@ export function ProjectWorkspaceView({
     openTabs,
     activeTabId,
     sidebarTab,
+    isWorkspaceExplorerCollapsed,
     isBottomTerminalOpen,
     error,
     clearError,
     setSidebarTab,
+    toggleWorkspaceExplorerCollapsed,
     toggleBottomTerminal,
     setBottomTerminalOpen,
     addProjectPath,
@@ -84,15 +89,22 @@ export function ProjectWorkspaceView({
     entries: activityEntries,
     environmentsByProject,
     isOverlayExpanded,
+    isLoadingEnvironments,
     toggleOverlayExpanded,
+    refreshProjectEnvironments,
+    launchProviderLogin,
   } = useActivityStore();
+
+  const { loadSessions } = useTerminalStore();
 
   const {
     threadsByProject,
+    isHistoryCollapsed,
     isLoading: isChatLoading,
     isSubmitting: isChatSubmitting,
     error: chatError,
     clearError: clearChatError,
+    toggleHistoryCollapsed,
     submitPrompt,
     clearThread,
   } = useChatStore();
@@ -117,6 +129,22 @@ export function ProjectWorkspaceView({
       {/* Project Selector Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#11141b] px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
+          {activeProject && (
+            <button
+              type="button"
+              onClick={toggleWorkspaceExplorerCollapsed}
+              aria-expanded={!isWorkspaceExplorerCollapsed}
+              aria-label="Toggle project explorer"
+              title={isWorkspaceExplorerCollapsed ? 'Show Project Explorer' : 'Hide Project Explorer'}
+              className="inline-flex shrink-0 items-center rounded border border-white/[0.08] bg-white/[0.03] p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200"
+            >
+              {isWorkspaceExplorerCollapsed ? (
+                <PanelLeftOpen className="h-3.5 w-3.5" />
+              ) : (
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
           <FolderOpen className="h-4 w-4 shrink-0 text-sky-400" />
 
           {projects.length > 0 ? (
@@ -225,7 +253,8 @@ export function ProjectWorkspaceView({
       ) : (
         <div className="flex min-h-0 flex-1">
           {/* Left Explorer / Source Control Sidebar */}
-          <aside className="flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0e1116]">
+          {!isWorkspaceExplorerCollapsed && (
+            <aside className="flex w-56 shrink-0 flex-col border-r border-white/[0.07] bg-[#0e1116] lg:w-60">
             <div className="grid grid-cols-2 border-b border-white/[0.07] bg-[#11141b] text-xs">
               <button
                 type="button"
@@ -281,6 +310,7 @@ export function ProjectWorkspaceView({
               )}
             </div>
           </aside>
+          )}
 
           {/* Main Canvas: Floating Activity Overlay + Collapsible Editor Tabs + Agent Chatbox */}
           <section className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0b0d10]">
@@ -368,17 +398,32 @@ export function ProjectWorkspaceView({
             <div className="min-h-0 flex-1">
               <ChatWorkspacePanel
                 project={activeProject}
+                projects={projects}
                 thread={projectThread}
                 environments={projectEnvironments}
+                isHistoryCollapsed={isHistoryCollapsed}
                 isLoading={isChatLoading}
                 isSubmitting={isChatSubmitting}
+                isRefreshingEnvironments={isLoadingEnvironments}
                 error={chatError}
                 onClearError={clearChatError}
+                onToggleHistory={toggleHistoryCollapsed}
+                onSelectProject={(projectId) => selectActiveProject(projectId)}
                 onSubmitPrompt={(promptText, provider) =>
                   submitPrompt(activeProject.id, promptText, provider)
                 }
                 onClearThread={() => clearThread(activeProject.id)}
                 onOpenDevTerminals={() => setBottomTerminalOpen(true)}
+                onRefreshEnvironments={async () => {
+                  await refreshProjectEnvironments(activeProject.id);
+                  await loadSessions();
+                }}
+                onLaunchProviderLogin={async (providerId: ProviderId) => {
+                  const session = await launchProviderLogin(activeProject.id, providerId);
+                  if (session) {
+                    setBottomTerminalOpen(true);
+                  }
+                }}
               />
             </div>
           </section>

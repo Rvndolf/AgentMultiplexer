@@ -36,6 +36,7 @@ import { TerminalViewport } from './TerminalViewport';
 interface TerminalWorkspaceProps {
   preferences: AppPreferences | null;
   activeProject: ProjectMetadata | null;
+  scopeProjectId?: string | null;
   projects: ProjectMetadata[];
   providers: ProviderInfo[];
   accounts: AccountProfile[];
@@ -94,6 +95,7 @@ function providerLabel(providerId: string, providers: ProviderInfo[]): string {
 export function TerminalWorkspace({
   preferences,
   activeProject,
+  scopeProjectId = null,
   projects,
   providers,
   accounts,
@@ -219,12 +221,19 @@ export function TerminalWorkspace({
     { id: 'shell', label: 'Shell' },
   ];
 
+  const scopedSessions = scopeProjectId
+    ? sessions.filter((s) => s.projectId === scopeProjectId || s.projectId === null)
+    : sessions;
+
   const countForFilter = (filter: ProviderFilter): number =>
     filter === 'all'
-      ? sessions.length
-      : sessions.filter((s) => s.providerId === filter).length;
+      ? scopedSessions.length
+      : scopedSessions.filter((s) => s.providerId === filter).length;
 
   const isVisibleSession = (session: TerminalSession): boolean => {
+    if (scopeProjectId && session.projectId !== scopeProjectId && session.projectId !== null) {
+      return false;
+    }
     if (providerFilter !== 'all' && session.providerId !== providerFilter) {
       return false;
     }
@@ -235,18 +244,20 @@ export function TerminalWorkspace({
       return session.id === maximizedId;
     }
     if (layoutMode === 'single') {
-      return session.id === (activeTerminalId ?? sessions[0]?.id ?? null);
+      const activeScoped =
+        scopedSessions.find((s) => s.id === activeTerminalId)?.id ?? scopedSessions[0]?.id ?? null;
+      return session.id === activeScoped;
     }
     return true;
   };
 
-  const minimizedSessions = sessions.filter(
+  const minimizedSessions = scopedSessions.filter(
     (s) =>
       minimizedIds.includes(s.id) &&
       (providerFilter === 'all' || s.providerId === providerFilter),
   );
 
-  const visibleCount = sessions.filter(isVisibleSession).length;
+  const visibleCount = scopedSessions.filter(isVisibleSession).length;
 
   const gridContainerClass = (() => {
     if (maximizedId !== null || layoutMode === 'single' || visibleCount <= 1) {
@@ -454,13 +465,13 @@ export function TerminalWorkspace({
       )}
 
       {/* Session tab strip (quick focus across all sessions in current provider filter) */}
-      {sessions.length > 0 && (
+      {scopedSessions.length > 0 && (
         <div
           role="tablist"
           aria-label="Terminal sessions"
           className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.07] bg-[#0e1116] px-2 py-1.5"
         >
-          {sessions
+          {scopedSessions
             .filter((s) => providerFilter === 'all' || s.providerId === providerFilter)
             .map((session) => {
               const isActive = session.id === activeTerminalId;
@@ -503,7 +514,7 @@ export function TerminalWorkspace({
 
       {/* Single persistent container keeping every TerminalViewport mounted across layout/tab/filter changes */}
       <div className="relative min-h-0 flex-1 overflow-y-auto bg-[#0b0d10]">
-        {sessions.length === 0 ? (
+        {scopedSessions.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center p-6 text-center">
             <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04]">
               <TerminalIcon className="h-5 w-5 text-sky-400" />
@@ -523,8 +534,9 @@ export function TerminalWorkspace({
               Launch Terminal
             </button>
           </div>
-        ) : (
-          <div className={gridContainerClass}>
+        )}
+        {sessions.length > 0 && (
+          <div className={scopedSessions.length === 0 ? 'hidden' : gridContainerClass}>
             {sessions.map((session) => {
               const visible = isVisibleSession(session);
               const isActive = session.id === activeTerminalId;

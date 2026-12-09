@@ -2,9 +2,12 @@ import { create } from 'zustand';
 import type {
   AgentActivityEntry,
   AgentEnvironmentSlot,
+  ProviderId,
+  TerminalSession,
   UnsubscribeFn,
 } from '@shared/types';
 import { desktopClient } from '../services/desktopClient';
+import { useTerminalStore } from './useTerminalStore';
 
 interface ActivityStoreState {
   entries: AgentActivityEntry[];
@@ -16,6 +19,8 @@ interface ActivityStoreState {
   toggleOverlayExpanded: () => void;
   initActivityBridge: () => UnsubscribeFn;
   ensureProjectEnvironments: (projectId: string) => Promise<void>;
+  refreshProjectEnvironments: (projectId: string) => Promise<void>;
+  launchProviderLogin: (projectId: string, providerId: ProviderId) => Promise<TerminalSession | null>;
   loadActivityForProject: (projectId: string) => Promise<void>;
 }
 
@@ -77,6 +82,39 @@ export const useActivityStore = create<ActivityStoreState>((set) => ({
       }));
     } catch {
       set({ isLoadingEnvironments: false });
+    }
+  },
+
+  refreshProjectEnvironments: async (projectId) => {
+    set({ isLoadingEnvironments: true });
+    try {
+      const [slots, entries] = await Promise.all([
+        desktopClient.environments.refreshProject(projectId),
+        desktopClient.activity.list(projectId),
+      ]);
+      set((state) => ({
+        environmentsByProject: {
+          ...state.environmentsByProject,
+          [projectId]: slots,
+        },
+        entries: [
+          ...state.entries.filter((e) => e.projectId !== projectId),
+          ...entries,
+        ],
+        isLoadingEnvironments: false,
+      }));
+    } catch {
+      set({ isLoadingEnvironments: false });
+    }
+  },
+
+  launchProviderLogin: async (projectId, providerId) => {
+    try {
+      const session = await desktopClient.environments.launchLogin(projectId, providerId);
+      useTerminalStore.getState().registerLaunchedSession(session);
+      return session;
+    } catch {
+      return null;
     }
   },
 

@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { AgentActivityEntry, AgentEnvironmentSlot } from '@shared/types';
 import { AgentActivityService } from '@main/services/activity/agentActivityService';
 
-describe('Phase 3C AgentActivityService', () => {
-  it('derives real activity entries from environment slots, records updates, and transitions on terminal exit', () => {
+describe('Phase 3C.1 AgentActivityService', () => {
+  it('derives real activity entries from environment slots, keeps idle CLIs out of working state, and transitions on terminal exit', () => {
     const broadcasts: AgentActivityEntry[][] = [];
     const service = new AgentActivityService((entries) => {
       broadcasts.push(entries);
@@ -17,10 +17,17 @@ describe('Phase 3C AgentActivityService', () => {
       defaultRoleLabel: 'Researcher',
       workingDirectory: '/repo',
       terminalId: 'term-codex',
-      installed: true,
+      version: '0.174.0',
       executablePath: '/opt/homebrew/bin/codex',
-      status: 'ready',
-      detail: 'Codex ready',
+      installState: 'installed',
+      authState: 'authenticated',
+      authMethod: 'chatgpt',
+      authCheckedAt: '2026-12-07T00:00:00.000Z',
+      terminalState: 'cli_running',
+      executionState: 'idle',
+      modelVerificationState: 'unverified',
+      diagnosticWarning: null,
+      detail: 'Logged in using ChatGPT',
       updatedAt: '2026-12-07T00:00:00.000Z',
     };
 
@@ -30,6 +37,8 @@ describe('Phase 3C AgentActivityService', () => {
       providerId: 'codex',
       roleLabel: 'Researcher',
       status: 'waiting',
+      taskSummary: 'CLI idle at prompt (Researcher)',
+      detail: 'Authenticated (ChatGPT) · Model unverified',
     });
 
     service.recordActivity({

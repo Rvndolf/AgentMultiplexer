@@ -24,6 +24,7 @@ const chatMessageSchema = z.object({
   status: z.enum(['pending', 'in_progress', 'completed', 'needs_input', 'error']),
   content: z.string(),
   detail: z.string().nullable().optional(),
+  unauthenticatedProviders: z.array(z.string()).optional(),
   createdAt: z.string(),
 });
 
@@ -37,6 +38,93 @@ const chatThreadSchema = z.object({
   messages: z.array(chatMessageSchema),
 });
 
+function loginCommandHint(providerId: ProviderId): string {
+  switch (providerId) {
+    case 'antigravity':
+      return 'agy acp --login';
+    case 'codex':
+      return 'codex login';
+    case 'opencode':
+      return 'opencode auth login';
+    default:
+      return `${providerId} login`;
+  }
+}
+
+function formatAuthSegment(slot: AgentEnvironmentSlot): string {
+  switch (slot.authState) {
+    case 'authenticated':
+      if (slot.authMethod === 'chatgpt') {
+        return 'Authenticated (ChatGPT)';
+      }
+      if (slot.authMethod === 'api_key') {
+        return 'Authenticated (API key)';
+      }
+      return 'Authenticated';
+    case 'unauthenticated':
+      return `Unauthenticated (run \`${loginCommandHint(slot.providerId)}\`)`;
+    case 'rate_limited':
+      return 'Authenticated (rate limited)';
+    case 'check_failed':
+      return `Auth check failed${slot.detail ? `: ${slot.detail}` : ''}`;
+    case 'check_unavailable':
+      return 'Auth check unavailable';
+    case 'unknown':
+    default:
+      return 'Auth status unverified';
+  }
+}
+
+function formatTerminalSegment(slot: AgentEnvironmentSlot): string {
+  if (slot.executionState === 'executing_task') {
+    return 'Executing task';
+  }
+  switch (slot.terminalState) {
+    case 'cli_running':
+      return 'CLI running (idle)';
+    case 'shell_running':
+      return 'Shell open (idle)';
+    case 'starting':
+      return 'Starting CLI';
+    case 'exited':
+      return 'CLI exited';
+    case 'error':
+      return 'CLI process error';
+    case 'not_created':
+    default:
+      return 'CLI not launched';
+  }
+}
+
+function formatSlotStatusLine(slot: AgentEnvironmentSlot): string {
+  const prefix = `- ${slot.displayName} (${slot.defaultRoleLabel})`;
+
+  if (slot.installState === 'missing') {
+    return `${prefix}: Not installed`;
+  }
+  if (slot.installState === 'probe_error') {
+    return `${prefix}: CLI probe error${slot.detail ? ` — ${slot.detail}` : ''}`;
+  }
+  if (slot.installState === 'checking') {
+    return `${prefix}: Checking CLI...`;
+  }
+
+  const parts: string[] = [
+    slot.version ? `Installed (v${slot.version})` : 'Installed',
+    formatAuthSegment(slot),
+    formatTerminalSegment(slot),
+  ];
+
+  if (slot.authState === 'authenticated' && slot.modelVerificationState === 'unverified') {
+    parts.push('Model unverified');
+  } else if (slot.modelVerificationState === 'failed') {
+    parts.push('Model check failed');
+  }
+
+  const warningNote = slot.diagnosticWarning ? ` [Note: ${slot.diagnosticWarning}]` : '';
+  return `${prefix}: ${parts.join(' · ')}${warningNote}`;
+}
+
 export interface ChatSessionDependencies {
   storageDir: string;
   projectWorkspaceService: ProjectWorkspaceService;
@@ -46,8 +134,8 @@ export interface ChatSessionDependencies {
 
 /**
  * Persists project-scoped UI conversation threads (`chat-sessions/<projectId>.json`)
- * and connects prompt submission cleanly to workspace agent environments without
- * prematurely implementing Phase 4's multi-agent planner or orchestration engine.
+ * and reports grounded environment readiness without implementing Phase 4's
+ * multi-agent planner or orchestration engine.
  */
 export class ChatSessionService {
   private readonly logger = new AppLogger('chat:sessions');
@@ -131,7 +219,6 @@ export class ChatSessionService {
       thread.id,
       project.id,
       project.name,
-      trimmed,
       slots,
       params.targetProviderId ?? null,
     );
@@ -160,7 +247,6 @@ export class ChatSessionService {
     threadId: string,
     projectId: string,
     projectName: string,
-    prompt: string,
     slots: AgentEnvironmentSlot[],
     targetProviderId: ProviderId | null,
   ): ChatMessage {
@@ -168,44 +254,58 @@ export class ChatSessionService {
       ? slots.filter((s) => s.providerId === targetProviderId)
       : slots;
 
-    const readySlots = targetSlots.filter((s) => s.status === 'ready' || s.status === 'running');
-    const unavailableSlots = targetSlots.filter((s) => s.status === 'unavailable');
-    const unauthSlots = targetSlots.filter((s) => s.status === 'unauthenticated');
-
-    for (const slot of readySlots) {
-      this.deps.agentActivityService.recordActivity({
-        projectId,
-        providerId: slot.providerId,
-        displayName: slot.displayName,
-        roleLabel: slot.defaultRoleLabel,
-        taskSummary: `Prompt queued for Phase 4 dispatch (${slot.defaultRoleLabel})`,
-        status: 'waiting',
-        detail: prompt.slice(0, 120),
-        terminalId: slot.terminalId,
-      });
-    }
-
-    const statusLines = targetSlots.map(
-      (s) => `- ${s.displayName} (${s.defaultRoleLabel}): ${s.status}${s.detail ? ` — ${s.detail}` : ''}`,
+    const runningCliSlots = targetSlots.filter(
+      (s) =>
+        s.installState === 'installed' &&
+        (s.terminalState === 'cli_running' || s.terminalState === 'starting'),
+    );
+    const authenticatedSlots = targetSlots.filter(
+      (s) => s.installState === 'installed' && s.authState === 'authenticated',
+    );
+    const missingSlots = targetSlots.filter((s) => s.installState === 'missing');
+    const unauthSlots = targetSlots.filter(
+      (s) => s.installState === 'installed' && s.authState === 'unauthenticated',
+    );
+    const checkFailedSlots = targetSlots.filter(
+      (s) => s.installState === 'installed' && s.authState === 'check_failed',
     );
 
+    const statusLines = targetSlots.map(formatSlotStatusLine);
+
     let status: ChatMessage['status'] = 'completed';
-    let headline = `Recorded task for ${projectName}.`;
+    let headline = '';
 
     if (targetSlots.length === 0) {
       status = 'error';
       headline = 'No matching agent environment found for this workspace.';
-    } else if (readySlots.length === 0 && unauthSlots.length > 0) {
-      status = 'needs_input';
-      headline = 'Authentication required in the selected agent environment(s) before execution.';
-    } else if (readySlots.length === 0 && unavailableSlots.length > 0) {
+    } else if (runningCliSlots.length === 0 && missingSlots.length === targetSlots.length) {
       status = 'error';
       headline = 'Selected agent CLI is not installed on this machine.';
-    } else {
+    } else if (authenticatedSlots.length === 0 && unauthSlots.length > 0 && runningCliSlots.length === 0) {
+      status = 'needs_input';
       headline =
-        `Prompt saved to ${projectName} conversation history (${readySlots.length}/${targetSlots.length} agent environment(s) ready). ` +
-        `Autonomous multi-agent planning and handoffs activate in Phase 4; open Dev Terminals anytime to interact with an initialized shell directly.`;
+        'Authentication required before the selected provider CLI can be initialized.';
+    } else if (
+      runningCliSlots.length === 0 &&
+      checkFailedSlots.length > 0 &&
+      unauthSlots.length === 0
+    ) {
+      status = 'error';
+      headline = 'Unable to verify provider authentication status.';
+    } else {
+      status = unauthSlots.length > 0 ? 'needs_input' : 'completed';
+      headline =
+        `Saved to ${projectName} conversation history (${runningCliSlots.length}/${targetSlots.length} CLI terminal(s) active; ${authenticatedSlots.length}/${targetSlots.length} authenticated). ` +
+        `Autonomous planning, delegation, and inter-agent handoffs activate in Phase 4; open Dev Terminals anytime to interact with an initialized provider CLI directly.`;
     }
+
+    const authHints = unauthSlots.map(
+      (s) => `${s.displayName}: run \`${loginCommandHint(s.providerId)}\``,
+    );
+    const detail =
+      authHints.length > 0
+        ? `Login required — ${authHints.join(' · ')}. Then click Refresh Status.`
+        : null;
 
     return {
       id: crypto.randomUUID(),
@@ -217,8 +317,9 @@ export class ChatSessionService {
         : 'Workspace Coordinator',
       providerId: targetProviderId,
       status,
-      content: `${headline}\n\nEnvironment Status:\n${statusLines.join('\n')}`,
-      detail: unauthSlots.length > 0 ? 'Login required via Agents -> Accounts or Dev Terminals.' : null,
+      content: `${headline}\n\nProvider Status:\n${statusLines.join('\n')}`,
+      detail,
+      unauthenticatedProviders: unauthSlots.map((s) => s.providerId),
       createdAt: new Date().toISOString(),
     };
   }

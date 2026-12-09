@@ -18,6 +18,7 @@ export const createTerminalSchema = z
     rows: z.number().int().min(4).max(200).optional(),
     projectId: z.string().trim().min(1).max(128).nullable().optional(),
     providerId: z.string().trim().min(1).max(64).optional(),
+    slotRole: z.enum(['environment', 'manual', 'login']).optional(),
     accountProfileId: z.string().trim().min(1).max(128).nullable().optional(),
     conversationId: z.string().trim().min(1).max(128).nullable().optional(),
   })

@@ -147,6 +147,8 @@ export interface AgentMultiplexerApi {
   };
   environments?: {
     ensureProject(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>>;
+    refreshProject?(projectId: string): Promise<IpcResult<AgentEnvironmentSlot[]>>;
+    launchLogin?(request: { projectId: string; providerId: ProviderId }): Promise<IpcResult<TerminalSession>>;
     list(projectId?: string): Promise<IpcResult<AgentEnvironmentSlot[]>>;
     onUpdated(listener: (slot: AgentEnvironmentSlot) => void): UnsubscribeFn;
   };

@@ -101,6 +101,25 @@ function clampRows(value: number | undefined): number {
 }
 
 /**
+ * Resolves PTY executable + args across platforms. On Windows, .cmd/.bat CLI
+ * shims (such as npm-installed CLIs) cannot be spawned directly by node-pty
+ * without cmd.exe /d /s /c.
+ */
+export function resolvePtySpawnCommand(
+  executable: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[] } {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+    return {
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', executable, ...args],
+    };
+  }
+  return { file: executable, args };
+}
+
+/**
  * Owns independent node-pty OS shell/CLI processes in the Electron main process.
  * Terminal sessions survive UI tab, filter, and layout switches until explicitly killed or exited.
  */
@@ -155,6 +174,7 @@ export class TerminalManager {
       exitSignal: null,
       projectId: request.projectId ?? null,
       providerId,
+      slotRole: request.slotRole ?? 'manual',
       accountProfileId: request.accountProfileId ?? null,
       conversationId: request.conversationId ?? null,
       createdAt: now,
@@ -163,10 +183,11 @@ export class TerminalManager {
 
     const launchArgs =
       request.args !== undefined ? request.args : buildShellLaunchArgs(shell);
+    const spawnTarget = resolvePtySpawnCommand(shell, launchArgs);
 
     let ptyHandle: PtyProcessHandle;
     try {
-      ptyHandle = this.spawnPty(shell, launchArgs, {
+      ptyHandle = this.spawnPty(spawnTarget.file, spawnTarget.args, {
         name: 'xterm-256color',
         cols,
         rows,

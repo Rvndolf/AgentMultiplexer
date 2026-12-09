@@ -137,6 +137,31 @@ describe('Phase 3B Provider Adapters & Registry', () => {
     expect(spec.executable).toBe('/opt/homebrew/bin/opencode');
     expect(spec.args).toEqual(['--session', 'ses_abc123']);
     expect(spec.envOverrides).toEqual({ XDG_DATA_HOME: '/tmp/oc-a/data' });
+
+    // OpenCode auth list reporting "No authenticated integrations" -> unauthenticated
+    vi.spyOn(executableResolver, 'runCliProbe').mockImplementation(async (_exe, args) => {
+      if (args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: 'v2.4.5', stderr: '' };
+      }
+      return { ok: true, exitCode: 0, stdout: 'No authenticated integrations\n', stderr: '' };
+    });
+    const ocAuth = await adapter.checkAccountStatus(
+      {
+        id: 'oc-acct',
+        providerId: 'opencode',
+        label: 'Default',
+        identifierHint: null,
+        authMode: 'cli-managed',
+        profilePath: null,
+        envVarKeyRef: null,
+        availability: 'unknown',
+        availabilityDetail: null,
+        lastCheckedAt: null,
+        createdAt: new Date().toISOString(),
+      },
+      {},
+    );
+    expect(ocAuth.availability).toBe('unauthenticated');
   });
 
   it('detects Codex CLI cleanly, checks official auth status, builds resume/login specs, and handles missing CLI', async () => {
@@ -216,6 +241,127 @@ describe('Phase 3B Provider Adapters & Registry', () => {
       args: ['resume', 'sess_999', 'Inspect tests'],
       envOverrides: {},
       cwd: '/repo',
+    });
+  });
+
+  it('handles Codex ChatGPT auth on stderr, embedded-mode/background-server warnings, unauthenticated state, and probe failures distinctly', async () => {
+    const codex = new CodexAdapter();
+    const acct: AccountProfile = {
+      id: 'codex-acct',
+      providerId: 'codex',
+      label: 'Codex Default',
+      identifierHint: null,
+      authMode: 'cli-managed',
+      profilePath: null,
+      envVarKeyRef: null,
+      availability: 'unknown',
+      availabilityDetail: null,
+      lastCheckedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const mockCodexLoginStatus = (probeResult: executableResolver.CliProbeResult) => {
+      vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue('/opt/homebrew/bin/codex');
+      vi.spyOn(executableResolver, 'runCliProbe').mockImplementation(async (_exe, args) => {
+        if (args[0] === '--version') {
+          return { ok: true, exitCode: 0, stdout: 'codex-cli 0.174.0', stderr: '' };
+        }
+        return probeResult;
+      });
+    };
+
+    // 1. Authenticated Codex account (output on stderr, as observed on codex-cli 0.174.0)
+    mockCodexLoginStatus({
+      ok: true,
+      exitCode: 0,
+      stdout: '',
+      stderr: 'Logged in using ChatGPT\n',
+    });
+    const chatGptAuth = await codex.checkAccountStatus(acct, {});
+    expect(chatGptAuth).toMatchObject({
+      availability: 'available',
+      authMethod: 'chatgpt',
+      diagnosticWarning: null,
+      detail: 'Logged in using ChatGPT',
+    });
+
+    // 2. Unauthenticated Codex account
+    mockCodexLoginStatus({
+      ok: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Not logged in\n',
+    });
+    const unauth = await codex.checkAccountStatus(acct, {});
+    expect(unauth).toMatchObject({
+      availability: 'unauthenticated',
+      authMethod: null,
+    });
+
+    // 3. Embedded-mode warning while authenticated
+    mockCodexLoginStatus({
+      ok: true,
+      exitCode: 0,
+      stdout: '',
+      stderr:
+        'Running without the shared background server: GCP sign-in requires embedded mode.\nLogged in using ChatGPT\n',
+    });
+    const embeddedWithAuth = await codex.checkAccountStatus(acct, {});
+    expect(embeddedWithAuth).toMatchObject({
+      availability: 'available',
+      authMethod: 'chatgpt',
+      detail: 'Logged in using ChatGPT',
+    });
+    expect(embeddedWithAuth.diagnosticWarning).toContain('GCP sign-in requires embedded mode');
+
+    // 4. Background server unavailable while API-key authentication remains valid
+    mockCodexLoginStatus({
+      ok: false,
+      exitCode: 1,
+      stdout: 'Logged in using an API key\n',
+      stderr: 'Warning: Running without the shared background server.\n',
+    });
+    const bgWarnApiKey = await codex.checkAccountStatus(acct, {});
+    expect(bgWarnApiKey).toMatchObject({
+      availability: 'available',
+      authMethod: 'api_key',
+    });
+    expect(bgWarnApiKey.diagnosticWarning).toContain('shared background server');
+
+    // 5. Authentication check command failure (must NOT misreport as unauthenticated)
+    mockCodexLoginStatus({
+      ok: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Command timed out after 8000ms',
+    });
+    const cmdFailure = await codex.checkAccountStatus(acct, {});
+    expect(cmdFailure).toMatchObject({
+      availability: 'error',
+      authMethod: null,
+    });
+    expect(cmdFailure.detail).toContain('timed out');
+
+    // 6. Codex executable missing
+    vi.spyOn(executableResolver, 'resolveExecutable').mockResolvedValue(null);
+    const missing = await codex.checkAccountStatus(acct, {});
+    expect(missing).toMatchObject({
+      availability: 'error',
+      authMethod: null,
+    });
+    expect(missing.detail).toContain('not found');
+
+    // 7. Authentication status unavailable / indeterminate
+    mockCodexLoginStatus({
+      ok: true,
+      exitCode: 0,
+      stdout: 'Codex status summary unavailable in current mode\n',
+      stderr: '',
+    });
+    const indeterminate = await codex.checkAccountStatus(acct, {});
+    expect(indeterminate).toMatchObject({
+      availability: 'unknown',
+      authMethod: null,
     });
   });
 });

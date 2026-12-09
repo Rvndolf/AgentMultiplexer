@@ -19,6 +19,13 @@ export const optionalProjectScopeSchema = z
   })
   .strict();
 
+export const launchEnvLoginSchema = z
+  .object({
+    projectId: z.string().uuid(),
+    providerId: z.string().trim().min(1).max(64),
+  })
+  .strict();
+
 export const submitChatPromptSchema = z
   .object({
     projectId: z.string().uuid(),
@@ -46,6 +53,20 @@ export function registerWorkspaceCollabHandlers(deps: WorkspaceCollabDependencie
     return runValidatedIpc(projectScopeSchema, { projectId: rawProjectId }, async ({ projectId }) => {
       const project = await projectWorkspaceService.getProjectOrThrow(projectId);
       return agentEnvironmentManager.ensureProjectEnvironments(project);
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.ENV_REFRESH_PROJECT, async (_event, rawProjectId: unknown) => {
+    return runValidatedIpc(projectScopeSchema, { projectId: rawProjectId }, async ({ projectId }) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(projectId);
+      return agentEnvironmentManager.refreshProjectEnvironments(project, { respawnExited: true });
+    });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.ENV_LAUNCH_LOGIN, async (_event, rawPayload: unknown) => {
+    return runValidatedIpc(launchEnvLoginSchema, rawPayload, async ({ projectId, providerId }) => {
+      const project = await projectWorkspaceService.getProjectOrThrow(projectId);
+      return agentEnvironmentManager.launchProviderLogin(project, providerId);
     });
   });
 

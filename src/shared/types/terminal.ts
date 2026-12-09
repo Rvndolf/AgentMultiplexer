@@ -26,6 +26,8 @@ export interface TerminalLayoutState {
   panelWeights: Record<string, number>;
 }
 
+export type TerminalSlotRole = 'environment' | 'manual' | 'login';
+
 export interface TerminalSession {
   id: string;
   title: string;
@@ -39,6 +41,7 @@ export interface TerminalSession {
   exitSignal: number | null;
   projectId: string | null;
   providerId: TerminalProviderCategory;
+  slotRole?: TerminalSlotRole;
   accountProfileId: string | null;
   conversationId: string | null;
   createdAt: string;
@@ -55,6 +58,7 @@ export interface CreateTerminalRequest {
   rows?: number;
   projectId?: string | null;
   providerId?: TerminalProviderCategory;
+  slotRole?: TerminalSlotRole;
   accountProfileId?: string | null;
   conversationId?: string | null;
 }
