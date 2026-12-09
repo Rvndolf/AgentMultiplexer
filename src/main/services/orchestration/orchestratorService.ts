@@ -1,4 +1,5 @@
 import type {
+  AgentEnvironmentSlot,
   AgentReport,
   AgentRoleDefinition,
   OrchestratedTask,
@@ -9,6 +10,7 @@ import type {
   WorkflowRecord,
   WorkflowTaskStatus,
 } from '@shared/types';
+import type { AccountManager } from '../agent/accountManager';
 import type { AgentEnvironmentManager } from '../agent/agentEnvironmentManager';
 import type { ProviderRegistry } from '../agent/providerRegistry';
 import { AppLogger } from '../logging/logger';
@@ -59,6 +61,7 @@ export interface OrchestratorServiceDependencies {
   projectWorkspaceService: ProjectWorkspaceService;
   agentEnvironmentManager: AgentEnvironmentManager;
   providerRegistry: ProviderRegistry;
+  accountManager?: AccountManager;
   dispatcher?: TaskDispatcher;
   evaluator?: TaskOutcomeEvaluator;
   onWorkflowSettled?: (workflow: WorkflowRecord) => void;
@@ -454,6 +457,32 @@ export class OrchestratorService {
     }
   }
 
+  private async resolveAccountIdsByProvider(
+    slots: ReadonlyArray<AgentEnvironmentSlot>,
+  ): Promise<Map<ProviderId, string | null>> {
+    const result = new Map<ProviderId, string | null>();
+    if (!this.deps.accountManager) {
+      return result;
+    }
+
+    const allAccounts = await this.deps.accountManager.list();
+    for (const slot of slots) {
+      if (result.has(slot.providerId)) {
+        continue;
+      }
+      const candidates = allAccounts.filter(
+        (acct) =>
+          acct.providerId === slot.providerId &&
+          (acct.availability === 'available' || acct.availability === 'unknown') &&
+          this.deps.accountManager!.evaluateHeadlessAccountSelection(acct).supported,
+      );
+      const preferred =
+        candidates.find((acct) => acct.availability === 'available') ?? candidates[0] ?? null;
+      result.set(slot.providerId, preferred ? preferred.id : null);
+    }
+    return result;
+  }
+
   private async runSchedulingTick(workflowId: string): Promise<void> {
     let wf = await this.deps.workflowManager.getOrThrow(workflowId);
     if (wf.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
@@ -627,12 +656,12 @@ export class OrchestratorService {
             continue;
           }
 
-          // Milestone 3 AccountManager integration: pass accountIdsByProvider here once
-          // ExecutionManager & account selection wiring are added.
+          const accountIdsByProvider = await this.resolveAccountIdsByProvider(slots);
           const candidates = TaskRouter.buildCandidatesFromEnvironments(
             slots,
             this.deps.providerRegistry,
             this.activeProviderCounts,
+            accountIdsByProvider,
           );
           const decision = this.deps.taskRouter.routeTask(postEnvTask, role, candidates);
 
@@ -651,11 +680,12 @@ export class OrchestratorService {
           }
 
           assignedProvider = decision.providerId;
+          const effectiveAccountId = postEnvTask.assignedAccountId ?? decision.accountId;
           this.incrementProviderCount(assignedProvider);
 
           await this.deps.workflowManager.assignTask(workflowId, task.id, {
             providerId: assignedProvider,
-            accountId: decision.accountId,
+            accountId: effectiveAccountId,
             reason: decision.reason,
           });
           await this.deps.workflowManager.transitionTaskStatus(workflowId, task.id, 'assigned', {
@@ -679,7 +709,7 @@ export class OrchestratorService {
             task: runningTask,
             role,
             providerId: assignedProvider,
-            accountId: decision.accountId,
+            accountId: effectiveAccountId,
             projectRootPath: project.rootPath,
             writeAccessApproved: runningTask.writeAccessRequired && !runningTask.requiresApproval,
           };

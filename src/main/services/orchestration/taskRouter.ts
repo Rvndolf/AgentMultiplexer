@@ -15,7 +15,10 @@ export interface AgentRoutingCandidate {
   installed: boolean;
   authState: EnvironmentAuthState;
   launchEligible: boolean;
-  capabilities: Pick<ProviderCapabilities, 'supportsHeadlessJson' | 'supportsInteractivePty'>;
+  capabilities: Pick<
+    ProviderCapabilities,
+    'supportsHeadlessJson' | 'supportsInteractivePty' | 'headlessExecution'
+  >;
   activeTaskCount: number;
 }
 
@@ -63,6 +66,7 @@ export class TaskRouter {
         capabilities: {
           supportsHeadlessJson: caps?.supportsHeadlessJson ?? false,
           supportsInteractivePty: caps?.supportsInteractivePty ?? false,
+          ...(caps?.headlessExecution ? { headlessExecution: { ...caps.headlessExecution } } : {}),
         },
         activeTaskCount: activeCountsByProvider.get(slot.providerId) ?? 0,
       };
@@ -70,7 +74,9 @@ export class TaskRouter {
   }
 
   routeTask(
-    task: Pick<OrchestratedTask, 'id' | 'roleId' | 'assignedProviderId'>,
+    task: Pick<OrchestratedTask, 'id' | 'roleId' | 'assignedProviderId'> & {
+      writeAccessRequired?: boolean;
+    },
     role: AgentRoleDefinition,
     candidates: ReadonlyArray<AgentRoutingCandidate>,
     options: TaskRoutingOptions = {},
@@ -128,6 +134,19 @@ export class TaskRouter {
           eligible: false,
           score: -1,
           reason: 'Provider does not support non-interactive headless JSON execution',
+        });
+        continue;
+      }
+      if (
+        task.writeAccessRequired &&
+        candidate.capabilities.headlessExecution &&
+        !candidate.capabilities.headlessExecution.write
+      ) {
+        considered.push({
+          providerId: candidate.providerId,
+          eligible: false,
+          score: -1,
+          reason: 'Provider does not support headless write execution',
         });
         continue;
       }

@@ -113,4 +113,58 @@ describe('TaskRouter', () => {
     expect(decision.providerId).toBeNull();
     expect(decision.considered.every((c) => !c.eligible)).toBe(true);
   });
+
+  it('rejects providers whose headlessExecution.write is false for write-capable tasks', () => {
+    const router = new TaskRouter();
+    const developerRole = BUILT_IN_AGENT_ROLES.find((r) => r.id === 'developer')!;
+    const candidates: AgentRoutingCandidate[] = [
+      {
+        providerId: 'antigravity',
+        displayName: 'Antigravity',
+        accountId: null,
+        installed: true,
+        authState: 'authenticated',
+        launchEligible: true,
+        capabilities: {
+          supportsHeadlessJson: true,
+          supportsInteractivePty: true,
+          headlessExecution: { readOnly: true, write: false, accountIsolation: 'cli-default-only' },
+        },
+        activeTaskCount: 0,
+      },
+      {
+        providerId: 'codex',
+        displayName: 'Codex CLI',
+        accountId: null,
+        installed: true,
+        authState: 'authenticated',
+        launchEligible: true,
+        capabilities: {
+          supportsHeadlessJson: true,
+          supportsInteractivePty: true,
+          headlessExecution: { readOnly: true, write: true, accountIsolation: 'cli-default-only' },
+        },
+        activeTaskCount: 0,
+      },
+    ];
+
+    const writeDecision = router.routeTask(
+      { id: 'w1', roleId: 'developer', assignedProviderId: 'antigravity', writeAccessRequired: true },
+      developerRole,
+      candidates,
+    );
+    expect(writeDecision.routed).toBe(true);
+    expect(writeDecision.providerId).toBe('codex');
+    expect(
+      writeDecision.considered.find((c) => c.providerId === 'antigravity')?.eligible,
+    ).toBe(false);
+
+    const readDecision = router.routeTask(
+      { id: 'r1', roleId: 'developer', assignedProviderId: 'antigravity', writeAccessRequired: false },
+      developerRole,
+      candidates,
+    );
+    expect(readDecision.routed).toBe(true);
+    expect(readDecision.providerId).toBe('antigravity');
+  });
 });

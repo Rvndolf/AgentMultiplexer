@@ -1,10 +1,19 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEnvironmentSlot, GeneratedPlanTaskInput } from '@shared/types';
+import * as executableResolver from '@main/platform/executableResolver';
+import { AccountManager } from '@main/services/agent/accountManager';
 import type { AgentEnvironmentManager } from '@main/services/agent/agentEnvironmentManager';
 import { ProviderRegistry } from '@main/services/agent/providerRegistry';
+import {
+  ExecutionManager,
+  type HeadlessChildProcess,
+  type HeadlessSpawnFn,
+} from '@main/services/orchestration/executionManager';
 import {
   OrchestratorService,
   type TaskDispatchContext,
@@ -1099,5 +1108,223 @@ describe('OrchestratorService', () => {
     const [r1, r2] = await Promise.all([w1, w2]);
     expect(r1.status).toBe('cancelled');
     expect(r2.status).toBe('cancelled');
+  });
+
+  it('Milestone 3: integrates AccountManager, TaskRouter, and ExecutionManager end-to-end across DAG, approvals, cancellation, and reports', async () => {
+    const dir = await makeTempDir();
+    const repoDir = path.join(dir, 'repo');
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.writeFile(path.join(repoDir, 'package.json'), '{"name":"repo"}\n', 'utf8');
+
+    const fileService = new ProjectFileService();
+    const gitService = new ProjectGitService(fileService);
+    const workspaceService = ProjectWorkspaceService.createFromDirectory(dir, gitService);
+    const project = await workspaceService.add({ rootPath: repoDir, name: 'ExecInteg' });
+
+    vi.spyOn(executableResolver, 'resolveExecutable').mockImplementation(
+      async (bin) => `/opt/homebrew/bin/${bin}`,
+    );
+
+    const accountManager = AccountManager.createFromDirectory(dir);
+    const ocProfileDir = path.join(dir, 'oc-isolated');
+    const ocAccount = await accountManager.add({
+      providerId: 'opencode',
+      label: 'OpenCode Isolated',
+      authMode: 'cli-profile-dir',
+      profilePath: ocProfileDir,
+    });
+    // Non-isolated Codex account must NOT be auto-selected by resolveAccountIdsByProvider
+    await accountManager.add({
+      providerId: 'codex',
+      label: 'Codex Default',
+      authMode: 'cli-managed',
+    });
+
+    const providerRegistry = ProviderRegistry.createDefault();
+    const roleRegistry = new RoleRegistry();
+    const workflowManager = new WorkflowManager({ storageDir: dir, roleRegistry });
+    const taskRouter = new TaskRouter();
+
+    const spawnRecords: Array<{
+      cmd: string;
+      args: readonly string[];
+      envXdg?: string;
+    }> = [];
+    const activeMockChildren = new Map<string, EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough; kill: () => boolean; pid: number }>();
+
+    const spawnProcess: HeadlessSpawnFn = (cmd, args, opts) => {
+      const emitter = new EventEmitter() as EventEmitter & {
+        pid: number;
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        kill: () => boolean;
+      };
+      emitter.pid = 55000 + spawnRecords.length;
+      emitter.stdin = new PassThrough();
+      emitter.stdout = new PassThrough();
+      emitter.stderr = new PassThrough();
+      emitter.kill = () => true;
+
+      spawnRecords.push({
+        cmd,
+        args,
+        envXdg: opts.env?.XDG_DATA_HOME,
+      });
+
+      if (args.some((a) => a.includes('HOLD_FOR_CANCEL'))) {
+        activeMockChildren.set('cancel', emitter);
+      } else {
+        queueMicrotask(() => {
+          if (cmd.endsWith('/opencode')) {
+            emitter.stdout.write('{"type":"step_start","sessionID":"ses_integ"}\n');
+            emitter.stdout.write('{"type":"text","sessionID":"ses_integ","part":{"type":"text","text":"Reviewed ok"}}\n');
+            emitter.stdout.write('{"type":"step_finish","sessionID":"ses_integ","part":{"reason":"stop","tokens":{"input":10,"output":4}}}\n');
+          } else {
+            emitter.stdout.write('{"type":"thread.started","thread_id":"th_integ"}\n');
+            emitter.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Codex step complete"}}\n');
+            emitter.stdout.write('{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}\n');
+          }
+          emitter.stdout.end();
+          emitter.stderr.end();
+          emitter.emit('close', 0, null);
+        });
+      }
+
+      return emitter as unknown as HeadlessChildProcess;
+    };
+
+    const executionManager = new ExecutionManager({
+      providerRegistry,
+      accountManager,
+      workflowManager,
+      spawnProcess,
+      processOps: { isAlive: () => false, terminateTree: async () => {} },
+    });
+
+    const slots: AgentEnvironmentSlot[] = [
+      {
+        id: `${project.id}::codex`,
+        projectId: project.id,
+        providerId: 'codex',
+        displayName: 'Codex CLI',
+        defaultRoleLabel: 'Researcher',
+        workingDirectory: repoDir,
+        terminalId: null,
+        version: '0.175.0',
+        executablePath: '/opt/homebrew/bin/codex',
+        installState: 'installed',
+        authState: 'authenticated',
+        authMethod: 'chatgpt',
+        authCheckedAt: new Date().toISOString(),
+        terminalState: 'not_created',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        readiness: { authRequirement: 'required', launchEligible: true },
+        diagnosticWarning: null,
+        detail: 'Ready',
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: `${project.id}::opencode`,
+        projectId: project.id,
+        providerId: 'opencode',
+        displayName: 'OpenCode',
+        defaultRoleLabel: 'Review & Docs',
+        workingDirectory: repoDir,
+        terminalId: null,
+        version: '2.4.5',
+        executablePath: '/opt/homebrew/bin/opencode',
+        installState: 'installed',
+        authState: 'authenticated',
+        authMethod: 'cli_managed',
+        authCheckedAt: new Date().toISOString(),
+        terminalState: 'not_created',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        readiness: { authRequirement: 'optional', launchEligible: true },
+        diagnosticWarning: null,
+        detail: 'Ready',
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const fakeEnvManager = {
+      ensureProjectEnvironments: vi.fn(async () => slots),
+    } as unknown as AgentEnvironmentManager;
+
+    const orchestrator = new OrchestratorService({
+      workflowManager,
+      roleRegistry,
+      taskRouter,
+      projectWorkspaceService: workspaceService,
+      agentEnvironmentManager: fakeEnvManager,
+      providerRegistry,
+      accountManager,
+      dispatcher: executionManager,
+    });
+
+    // 1. Full DAG: t-read (codex cli-default) -> t-write (codex workspace-write, gated) -> t-review (opencode isolated XDG)
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Milestone 3 DAG',
+      objective: 'End-to-end headless execution',
+      tasks: [
+        makeTask('t-read', { roleId: 'researcher', recommendedProviderId: 'codex' }),
+        makeTask('t-write', {
+          roleId: 'developer',
+          dependencies: ['t-read'],
+          writeAccessRequired: true,
+          recommendedProviderId: 'codex',
+        }),
+        makeTask('t-review', {
+          roleId: 'reviewer',
+          dependencies: ['t-write'],
+          recommendedProviderId: 'opencode',
+        }),
+      ],
+    });
+
+    await workflowManager.approveWorkflow(wf.id, { allowWriteActions: false });
+    const idlePromise = orchestrator.waitForWorkflowIdle(wf.id);
+    await orchestrator.startWorkflow(wf.id);
+    const idleWf = await idlePromise;
+
+    expect(idleWf.tasks[0]?.status).toBe('completed');
+    expect(idleWf.tasks[0]?.assignedAccountId).toBeNull();
+    expect(idleWf.tasks[0]?.report?.summary).toBe('Codex step complete');
+    expect(idleWf.tasks[1]?.status).toBe('awaiting_approval');
+
+    await orchestrator.approveAndContinueTask(wf.id, 't-write');
+    const doneWf = await orchestrator.waitForWorkflowCompletion(wf.id);
+    expect(doneWf.status).toBe('completed');
+    expect(doneWf.tasks[1]?.report?.summary).toBe('Codex step complete');
+    expect(doneWf.tasks[2]?.assignedAccountId).toBe(ocAccount.id);
+    expect(doneWf.tasks[2]?.report?.summary).toBe('Reviewed ok');
+    expect(doneWf.finalReport?.completedTaskIds).toEqual(['t-read', 't-write', 't-review']);
+    expect(spawnRecords[1]?.args).toContain('workspace-write');
+    expect(spawnRecords[2]?.envXdg).toBe(path.join(ocProfileDir, 'data'));
+
+    // 2. Cancellation during headless execution aborts child and settles cancelled
+    const wfCancel = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Cancel Headless',
+      objective: 'HOLD_FOR_CANCEL',
+      tasks: [
+        makeTask('c1', {
+          description: 'HOLD_FOR_CANCEL',
+          roleId: 'reviewer',
+          recommendedProviderId: 'opencode',
+        }),
+      ],
+    });
+    await workflowManager.approveWorkflow(wfCancel.id);
+    await orchestrator.startWorkflow(wfCancel.id);
+    await vi.waitFor(() => expect(activeMockChildren.has('cancel')).toBe(true));
+
+    const cancelled = await orchestrator.cancelWorkflow(wfCancel.id, 'User stopped');
+    activeMockChildren.get('cancel')?.emit('close', null, 'SIGTERM');
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.tasks[0]?.status).toBe('cancelled');
   });
 });
