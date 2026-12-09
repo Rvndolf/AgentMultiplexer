@@ -345,4 +345,197 @@ describe('ResultEvaluator', () => {
     expect(res.verdict).toBe('blocked');
     expect(res.evaluation?.outcomeClass).toBe('inconclusive');
   });
+
+  it('M4-01: never false-approves plain-string criteria when coordinator fails (missing creds, timeout, network) or returns empty criteriaResults', async () => {
+    const dir = await makeTempDir();
+
+    for (const errMsg of [
+      'MISSING_CREDENTIALS: API key not configured',
+      'TIMEOUT: Request timed out after 60000ms',
+      'NETWORK_ERROR: ECONNRESET',
+    ]) {
+      const failingCoord = {
+        evaluateTaskReport: vi.fn(async () => {
+          throw new Error(errMsg);
+        }),
+      };
+      const evaluator = new ResultEvaluator({ coordinatorAgentService: failingCoord });
+
+      // Plain-string test criterion with no test evidence must be caught deterministically BEFORE coordinator is even called
+      const testClaimCtx = makeContext(dir, {
+        acceptanceCriteria: ['All unit tests pass'],
+        structuredCriteria: [],
+      });
+      const testClaimRes = await evaluator.evaluate(testClaimCtx, {
+        status: 'completed',
+        report: makeReport({ testResults: [], commandsExecuted: [] }),
+      });
+      expect(testClaimRes.verdict).toBe('revision_required');
+      expect(testClaimRes.evaluation?.outcomeClass).toBe('inconclusive');
+      expect(failingCoord.evaluateTaskReport).not.toHaveBeenCalled();
+
+      // General plain-string criterion with coordinator failure must return blocked/inconclusive, NEVER approved
+      const plainCtx = makeContext(dir, {
+        acceptanceCriteria: ['Refactor auth handler cleanly'],
+        structuredCriteria: [],
+      });
+      const plainRes = await evaluator.evaluate(plainCtx, {
+        status: 'completed',
+        report: makeReport(),
+      });
+      expect(plainRes.verdict).toBe('blocked');
+      expect(plainRes.evaluation?.outcomeClass).toBe('inconclusive');
+    }
+
+    // Mixed plain-string + structured criteria: required custom criterion still blocks on coordinator failure
+    const mixedFailCoord = {
+      evaluateTaskReport: vi.fn(async () => {
+        throw new Error('Network error');
+      }),
+    };
+    const mixedEval = new ResultEvaluator({ coordinatorAgentService: mixedFailCoord });
+    const mixedCtx = makeContext(dir, {
+      acceptanceCriteria: ['Docs updated'],
+      structuredCriteria: [
+        { id: 'c1', kind: 'output_contains', description: 'Output mentions DONE', expectedText: 'DONE', required: true },
+        { id: 'c2', kind: 'custom', description: 'Semantic clarity', required: true },
+      ],
+    });
+    const mixedRes = await mixedEval.evaluate(mixedCtx, {
+      status: 'completed',
+      report: makeReport({ rawOutputExcerpt: 'DONE' }),
+    });
+    expect(mixedRes.verdict).toBe('blocked');
+
+    // Coordinator returning 'approved' with empty criteriaResults on a task with declared criteria must NOT approve
+    const emptyCoord = {
+      evaluateTaskReport: vi.fn(async () => ({
+        taskId: 't-1',
+        verdict: 'approved' as const,
+        summary: 'Approved with no criteria checked',
+        criteriaResults: [],
+        revisionFeedback: null,
+        evaluatedBy: 'anthropic' as const,
+        evaluatedAt: new Date().toISOString(),
+      })),
+    };
+    const emptyEval = new ResultEvaluator({ coordinatorAgentService: emptyCoord });
+    const emptyRes = await emptyEval.evaluate(
+      makeContext(dir, {
+        acceptanceCriteria: [],
+        structuredCriteria: [{ id: 'c-custom', kind: 'custom', description: 'Check', required: true }],
+      }),
+      { status: 'completed', report: makeReport() },
+    );
+    expect(emptyRes.verdict).toBe('revision_required');
+  });
+
+  it('M4-06 & M4-08A: rejects unrelated commands for test criteria and rejects coordinator approval when any required criterion is unmet', async () => {
+    const dir = await makeTempDir();
+    const evaluator = new ResultEvaluator();
+
+    // git status alone must NOT satisfy "All unit tests pass"
+    const gitOnlyRes = await evaluator.evaluate(
+      makeContext(dir, { acceptanceCriteria: ['All unit tests pass'], structuredCriteria: [] }),
+      {
+        status: 'completed',
+        report: makeReport({ commandsExecuted: ['git status'], testResults: [] }),
+      },
+    );
+    expect(gitOnlyRes.verdict).toBe('revision_required');
+    expect(gitOnlyRes.evaluation?.outcomeClass).toBe('inconclusive');
+
+    // Matching verification command (npm test) satisfies deterministic plain-string test check
+    const npmTestRes = await evaluator.evaluate(
+      makeContext(dir, { acceptanceCriteria: ['All unit tests pass'], structuredCriteria: [] }),
+      {
+        status: 'completed',
+        report: makeReport({ commandsExecuted: ['npm test'], testResults: [] }),
+      },
+    );
+    expect(npmTestRes.verdict).toBe('completed');
+
+    // M4-08A: Coordinator returns approved while one required criterion has met: false -> must downgrade to revision_required
+    const inconsistentCoord = {
+      evaluateTaskReport: vi.fn(async () => ({
+        taskId: 't-1',
+        verdict: 'approved' as const,
+        summary: 'Approved anyway',
+        criteriaResults: [
+          { criterion: 'Custom check', met: false, evidence: 'Missing test coverage' },
+        ],
+        revisionFeedback: null,
+        evaluatedBy: 'anthropic' as const,
+        evaluatedAt: new Date().toISOString(),
+      })),
+    };
+    const coordEval = new ResultEvaluator({ coordinatorAgentService: inconsistentCoord });
+    const downgraded = await coordEval.evaluate(
+      makeContext(dir, {
+        structuredCriteria: [{ id: 'c1', kind: 'custom', description: 'Custom check', required: true }],
+      }),
+      { status: 'completed', report: makeReport() },
+    );
+    expect(downgraded.verdict).toBe('revision_required');
+    expect(downgraded.evaluation?.verdict).toBe('revision_required');
+  });
+
+  it('M4-07: normalizes valid absolute file_modified paths inside project root and rejects outside-root or symlink-escaped paths', async () => {
+    const root = await makeTempDir();
+    const repoDir = path.join(root, 'repo');
+    const outsideDir = path.join(root, 'outside');
+    await fs.mkdir(path.join(repoDir, 'src'), { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const absInside = path.join(repoDir, 'src/app.ts');
+    const absOutside = path.join(outsideDir, 'app.ts');
+    await fs.writeFile(absInside, 'export const a = 1;\n', 'utf8');
+    await fs.writeFile(absOutside, 'export const b = 2;\n', 'utf8');
+    await fs.symlink(absOutside, path.join(repoDir, 'src/escape.ts'));
+
+    const evaluator = new ResultEvaluator();
+
+    // Valid absolute path inside project root matches relative targetPath
+    const absPass = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c1', kind: 'file_modified', description: 'Modified app.ts', targetPath: 'src/app.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [absInside] }) },
+    );
+    expect(absPass.verdict).toBe('completed');
+
+    // Relative path matches
+    const relPass = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c1', kind: 'file_modified', description: 'Modified app.ts', targetPath: 'src/app.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: ['./src/app.ts'] }) },
+    );
+    expect(relPass.verdict).toBe('completed');
+
+    // Outside-root absolute path does NOT match
+    const outsideFail = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c1', kind: 'file_modified', description: 'Modified app.ts', targetPath: 'src/app.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [absOutside] }) },
+    );
+    expect(outsideFail.verdict).toBe('revision_required');
+
+    // Symlink escaping project root does NOT match
+    const symlinkFail = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c1', kind: 'file_modified', description: 'Modified escape.ts', targetPath: 'src/escape.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: ['src/escape.ts'] }) },
+    );
+    expect(symlinkFail.verdict).toBe('revision_required');
+  });
 });

@@ -22,6 +22,8 @@ import type {
 
 const TEST_CLAIM_REGEX =
   /\b(tests?\s+(?:pass|passed|passing)|unit\s+tests?\s+(?:pass|passed)|typecheck\s+(?:pass|passed))\b/i;
+const VERIFICATION_CMD_REGEX =
+  /\b(vitest|jest|mocha|pytest|ava|tap|cargo\s+test|go\s+test|npm\s+(?:run\s+)?(?:test|typecheck|lint|check)|pnpm\s+(?:run\s+)?(?:test|typecheck|lint|check)|yarn\s+(?:test|typecheck|lint|check)|tsc\b|eslint\b|biome\b|ruff\b|mypy\b|flake8\b)\b/i;
 const ERROR_ISSUE_REGEX = /\b(fail|failed|error|exception|broken|crash|blocked|timeout)\b/i;
 
 export interface ResultEvaluatorDependencies {
@@ -188,7 +190,17 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       }
     }
 
-    // 3. Plain-string acceptance criteria check when no coordinator will evaluate them
+    // 3. Always run deterministic plain-string checks when structuredCriteria is empty
+    if (structured.length === 0) {
+      for (const textCriterion of context.task.acceptanceCriteria) {
+        const check = this.evaluatePlainStringCriterion(textCriterion, report);
+        criteriaResults.push(check);
+        if (!check.met) {
+          missingEvidence.push(`${textCriterion}: ${check.evidence}`);
+        }
+      }
+    }
+
     const willUseCoordinator =
       this.useCoordinator &&
       Boolean(this.deps.coordinatorAgentService) &&
@@ -215,28 +227,18 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           evidence: 'No semantic coordinator available to verify custom criterion.',
         });
       }
-
-      if (structured.length === 0) {
-        for (const textCriterion of context.task.acceptanceCriteria) {
-          const check = this.evaluatePlainStringCriterion(textCriterion, report);
-          criteriaResults.push(check);
-          if (!check.met) {
-            if (check.status === 'inconclusive') {
-              outcomeClass = 'inconclusive';
-            }
-            missingEvidence.push(`${textCriterion}: ${check.evidence}`);
-          }
-        }
-      }
     }
 
     // If deterministic gate already found missing/failed evidence, return revision_required now
     if (missingEvidence.length > 0) {
       if (failedTests.length > 0) {
         outcomeClass = 'rejected';
-      } else if (hasUnverifiedRequiredCustom) {
+      } else if (
+        hasUnverifiedRequiredCustom ||
+        criteriaResults.some((c) => c.status === 'inconclusive')
+      ) {
         outcomeClass = 'inconclusive';
-      } else if (outcomeClass === 'accepted') {
+      } else {
         outcomeClass = 'incomplete';
       }
 
@@ -277,20 +279,48 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
 
         const mergedCriteria = [...criteriaResults];
         for (const coordItem of coordEval.criteriaResults) {
-          const alreadyDeterministic = mergedCriteria.some(
+          const idx = mergedCriteria.findIndex(
             (existing) =>
               existing.criterion.toLowerCase() === coordItem.criterion.toLowerCase(),
           );
-          if (!alreadyDeterministic) {
+          if (idx < 0) {
             mergedCriteria.push({
               ...coordItem,
               status: coordItem.met ? 'met' : 'not_met',
             });
+          } else if (!coordItem.met && mergedCriteria[idx]!.met) {
+            // Coordinator can downgrade a plain-string criterion, never override deterministic failure
+            mergedCriteria[idx] = {
+              ...mergedCriteria[idx]!,
+              met: false,
+              status: 'not_met',
+              evidence: coordItem.evidence,
+            };
           }
         }
 
-        // Coordinator can downgrade, never override deterministic failures
-        if (coordEval.verdict === 'approved') {
+        const optionalStructuredIds = new Set(
+          structured.filter((c) => !c.required).map((c) => c.id),
+        );
+        const optionalStructuredDescriptions = new Set(
+          structured.filter((c) => !c.required).map((c) => c.description.toLowerCase()),
+        );
+        const isOptionalCriterion = (c: TaskEvaluationCriterionResult): boolean =>
+          (c.criterionId != null && optionalStructuredIds.has(c.criterionId)) ||
+          optionalStructuredDescriptions.has(c.criterion.toLowerCase());
+
+        const unmetRequired = mergedCriteria.filter(
+          (c) => !c.met && !isOptionalCriterion(c),
+        );
+        const hasDeclaredCriteria =
+          context.task.acceptanceCriteria.length > 0 || structured.some((c) => c.required);
+
+        // Coordinator can downgrade, never override deterministic failures or approve with unmet/empty criteria
+        if (
+          coordEval.verdict === 'approved' &&
+          unmetRequired.length === 0 &&
+          (!hasDeclaredCriteria || mergedCriteria.length > 0)
+        ) {
           return this.buildResult({
             taskId: context.task.id,
             verdict: 'completed',
@@ -305,9 +335,15 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           });
         }
 
-        const coordMissing = mergedCriteria
-          .filter((c) => !c.met)
-          .map((c) => `${c.criterion}: ${c.evidence}`);
+        const coordMissing =
+          unmetRequired.length > 0
+            ? unmetRequired.map((c) => `${c.criterion}: ${c.evidence}`)
+            : mergedCriteria.length === 0 && hasDeclaredCriteria
+              ? ['Coordinator returned approved without any evaluated criteria results.']
+              : mergedCriteria
+                  .filter((c) => !c.met)
+                  .map((c) => `${c.criterion}: ${c.evidence}`);
+
         const verdict =
           coordEval.verdict === 'failed'
             ? 'failed'
@@ -324,20 +360,24 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
                   ),
               ).slice(0, 3900)
             : null;
+        const summaryText =
+          coordEval.verdict === 'approved' && coordMissing.length > 0
+            ? `Coordinator approval rejected because required criteria remain unmet: ${coordMissing[0]}`
+            : coordEval.summary;
 
         return this.buildResult({
           taskId: context.task.id,
           verdict,
-          evalVerdict: coordEval.verdict,
+          evalVerdict: coordEval.verdict === 'approved' ? 'revision_required' : coordEval.verdict,
           outcomeClass: verdict === 'revision_required' ? 'incomplete' : 'rejected',
           attemptNumber,
-          summary: scrubSensitiveStrings(coordEval.summary).slice(0, 3900),
+          summary: scrubSensitiveStrings(summaryText).slice(0, 3900),
           criteriaResults: mergedCriteria,
           missingEvidence: coordMissing,
           revisionFeedback: feedback,
           evaluatedBy,
           ...(verdict === 'failed' || verdict === 'blocked'
-            ? { error: scrubSensitiveStrings(coordEval.summary).slice(0, 3900) }
+            ? { error: scrubSensitiveStrings(summaryText).slice(0, 3900) }
             : {}),
         });
       } catch (error) {
@@ -349,15 +389,17 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           error: msg,
         });
 
-        const hasRequiredCustom = semanticCustomCriteria.some((c) => c.required);
-        if (hasRequiredCustom) {
+        const requiresSemanticEval =
+          semanticCustomCriteria.some((c) => c.required) ||
+          (structured.length === 0 && context.task.acceptanceCriteria.length > 0);
+        if (requiresSemanticEval) {
           return this.buildResult({
             taskId: context.task.id,
             verdict: 'blocked',
             evalVerdict: 'blocked',
             outcomeClass: 'inconclusive',
             attemptNumber,
-            summary: `Coordinator evaluation unavailable for required custom criteria: ${msg}`.slice(
+            summary: `Coordinator evaluation unavailable for required semantic criteria: ${msg}`.slice(
               0,
               3900,
             ),
@@ -369,14 +411,14 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           });
         }
 
-        // All deterministic criteria already passed; approve with explicit note if no required custom criteria
+        // All required deterministic structured criteria already passed and no required semantic criteria existed
         return this.buildResult({
           taskId: context.task.id,
           verdict: 'completed',
           evalVerdict: 'approved',
           outcomeClass: 'accepted',
           attemptNumber,
-          summary: `Deterministic criteria satisfied; coordinator semantic check skipped (${msg}).`.slice(
+          summary: `Deterministic criteria satisfied; optional coordinator semantic check skipped (${msg}).`.slice(
             0,
             3900,
           ),
@@ -436,10 +478,32 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       }
 
       case 'file_modified': {
-        const targetNorm = normalizePosixRelPath(criterion.targetPath ?? '');
-        const matched = report.filesModified.find(
-          (f) => normalizePosixRelPath(f) === targetNorm,
+        const target = criterion.targetPath?.trim() ?? '';
+        const resolved = await this.resolveContainedPath(context.projectRootPath, target);
+        if (!resolved.ok) {
+          return {
+            criterionId: criterion.id,
+            criterion: criterion.description,
+            met: false,
+            status: 'not_met',
+            evidence: resolved.reason,
+          };
+        }
+        const expectedRel = normalizePosixRelPath(
+          path.relative(resolved.realRoot, resolved.absPath),
         );
+        let matched: string | null = null;
+        for (const reported of report.filesModified) {
+          const normalized = await this.normalizeReportedPathToRelative(
+            context.projectRootPath,
+            resolved.realRoot,
+            reported,
+          );
+          if (normalized && normalized === expectedRel) {
+            matched = reported;
+            break;
+          }
+        }
         return {
           criterionId: criterion.id,
           criterion: criterion.description,
@@ -447,7 +511,7 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           status: matched ? 'met' : 'not_met',
           evidence: matched
             ? `Reported modified file matches "${matched}".`
-            : `Expected modified file "${criterion.targetPath}" not found in report.filesModified.`,
+            : `Expected modified file "${criterion.targetPath}" not found within project root in report.filesModified.`,
         };
       }
 
@@ -532,18 +596,21 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
     criterion: string,
     report: AgentReport,
   ): TaskEvaluationCriterionResult {
-    if (
-      TEST_CLAIM_REGEX.test(criterion) &&
-      report.testResults.length === 0 &&
-      report.commandsExecuted.length === 0
-    ) {
-      return {
-        criterion,
-        met: false,
-        status: 'inconclusive',
-        evidence:
-          'Criterion requires passing tests/verification, but no testResults or commandsExecuted were recorded.',
-      };
+    if (TEST_CLAIM_REGEX.test(criterion)) {
+      const hasPassingTestResults =
+        report.testResults.length > 0 && report.testResults.every((t) => t.passed);
+      const hasVerificationCommand = report.commandsExecuted.some((cmd) =>
+        VERIFICATION_CMD_REGEX.test(cmd),
+      );
+      if (!hasPassingTestResults && !hasVerificationCommand) {
+        return {
+          criterion,
+          met: false,
+          status: 'inconclusive',
+          evidence:
+            'Criterion requires passing tests/verification, but no passing testResults or matching verification command was recorded.',
+        };
+      }
     }
 
     const evidenceParts = [
@@ -564,10 +631,47 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
     };
   }
 
+  private async normalizeReportedPathToRelative(
+    projectRootPath: string,
+    realRoot: string,
+    rawPath: string,
+  ): Promise<string | null> {
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes('\0')) {
+      return null;
+    }
+
+    if (
+      path.isAbsolute(trimmed) ||
+      path.win32.isAbsolute(trimmed) ||
+      /^[a-zA-Z]:/.test(trimmed)
+    ) {
+      const candidate = path.resolve(trimmed);
+      let resolvedTarget = candidate;
+      try {
+        resolvedTarget = await fs.realpath(candidate);
+      } catch {
+        // File may not exist; still verify lexical containment
+      }
+      if (!isPathInsideRoot(realRoot, resolvedTarget, this.platform)) {
+        return null;
+      }
+      return normalizePosixRelPath(path.relative(realRoot, resolvedTarget));
+    }
+
+    const contained = await this.resolveContainedPath(projectRootPath, trimmed);
+    if (!contained.ok) {
+      return null;
+    }
+    return normalizePosixRelPath(path.relative(contained.realRoot, contained.absPath));
+  }
+
   private async resolveContainedPath(
     projectRootPath: string,
     relativeTarget: string,
-  ): Promise<{ ok: true; absPath: string } | { ok: false; reason: string }> {
+  ): Promise<
+    { ok: true; absPath: string; realRoot: string } | { ok: false; reason: string }
+  > {
     if (
       !relativeTarget ||
       relativeTarget.includes('\0') ||
@@ -601,9 +705,9 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           reason: `Target path "${relativeTarget}" resolves via symlink outside project root.`,
         };
       }
-      return { ok: true, absPath: realTarget };
+      return { ok: true, absPath: realTarget, realRoot };
     } catch {
-      return { ok: true, absPath: candidate };
+      return { ok: true, absPath: candidate, realRoot };
     }
   }
 
