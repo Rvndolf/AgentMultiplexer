@@ -25,6 +25,34 @@ export const playwrightMcpConfigSchema = z.object({
   headless: z.boolean(),
 });
 
+export const coordinatorPricingSchema = z
+  .object({
+    inputPerMillionUsd: z.number().nonnegative(),
+    outputPerMillionUsd: z.number().nonnegative(),
+  })
+  .strict();
+
+export const coordinatorPreferencesSchema = z
+  .object({
+    providerId: z.string().trim().min(1).max(64),
+    modelId: z.string().trim().min(1).max(128),
+    timeoutMs: z.number().int().min(5000).max(600000),
+    maxRetries: z.number().int().min(0).max(5),
+    pricingOverrides: z.record(z.string(), coordinatorPricingSchema).optional(),
+  })
+  .strict();
+
+export const orchestrationPreferencesSchema = z
+  .object({
+    maxConcurrency: z.number().int().min(1).max(8),
+    maxConcurrentWriteTasks: z.literal(1),
+    defaultMaxRetries: z.number().int().min(0).max(5),
+    defaultTimeoutMs: z.number().int().min(10000).max(1800000),
+    requireApprovalBeforeRun: z.boolean(),
+    allowOpenCodeAutoApprove: z.boolean(),
+  })
+  .strict();
+
 export const appPreferencesSchema = z.object({
   theme: z.literal('dark'),
   defaultWorkingDirectory: z.string().trim().min(1).max(1024),
@@ -32,6 +60,8 @@ export const appPreferencesSchema = z.object({
   antigravityCliPath: z.string().trim().min(1).max(1024),
   playwrightMcp: playwrightMcpConfigSchema,
   sidebarCollapsed: z.boolean().optional().default(false),
+  coordinator: coordinatorPreferencesSchema.optional(),
+  orchestration: orchestrationPreferencesSchema.optional(),
   updatedAt: z.string(),
 });
 
@@ -42,6 +72,8 @@ export const appPreferencesPatchSchema = z
     antigravityCliPath: z.string().trim().min(1).max(1024).optional(),
     playwrightMcp: playwrightMcpConfigSchema.partial().optional(),
     sidebarCollapsed: z.boolean().optional(),
+    coordinator: coordinatorPreferencesSchema.optional(),
+    orchestration: orchestrationPreferencesSchema.optional(),
   })
   .strict();
 
@@ -67,6 +99,20 @@ export function createDefaultPreferences(): AppPreferences {
       headless: false,
     },
     sidebarCollapsed: false,
+    coordinator: {
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-4-5',
+      timeoutMs: 60000,
+      maxRetries: 2,
+    },
+    orchestration: {
+      maxConcurrency: 2,
+      maxConcurrentWriteTasks: 1,
+      defaultMaxRetries: 2,
+      defaultTimeoutMs: 300000,
+      requireApprovalBeforeRun: true,
+      allowOpenCodeAutoApprove: false,
+    },
     updatedAt: new Date().toISOString(),
   };
 }
@@ -111,6 +157,24 @@ export class PreferencesService {
         ...patch.playwrightMcp,
       },
       sidebarCollapsed: patch.sidebarCollapsed ?? current.sidebarCollapsed ?? false,
+      coordinator: {
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet-4-5',
+        timeoutMs: 60000,
+        maxRetries: 2,
+        ...current.coordinator,
+        ...patch.coordinator,
+      },
+      orchestration: {
+        maxConcurrency: 2,
+        maxConcurrentWriteTasks: 1,
+        defaultMaxRetries: 2,
+        defaultTimeoutMs: 300000,
+        requireApprovalBeforeRun: true,
+        allowOpenCodeAutoApprove: false,
+        ...current.orchestration,
+        ...patch.orchestration,
+      },
       updatedAt: new Date().toISOString(),
     };
 
