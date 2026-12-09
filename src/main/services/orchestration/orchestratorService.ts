@@ -363,10 +363,39 @@ export class OrchestratorService {
   }
 
   async retryTask(workflowId: string, taskId: string, reason: string): Promise<WorkflowRecord> {
-    await this.deps.workflowManager.incrementTaskRetry(workflowId, taskId, reason);
-    await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, 'ready', {
+    const initialWf = await this.deps.workflowManager.getOrThrow(workflowId);
+    const initialTask = initialWf.tasks.find((t) => t.id === taskId);
+    if (!initialTask) {
+      throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+    }
+    if (initialTask.status !== 'failed' && initialTask.status !== 'blocked') {
+      throw new Error(
+        `Cannot retry task "${taskId}" from status "${initialTask.status}".`,
+      );
+    }
+    const incompleteDeps = initialTask.dependencies.filter((depId) => {
+      const dep = initialWf.tasks.find((t) => t.id === depId);
+      return dep?.status !== 'completed';
+    });
+    if (incompleteDeps.length > 0) {
+      throw new Error(
+        `Cannot retry task "${taskId}" while dependencies remain incomplete: ${incompleteDeps.join(', ')}`,
+      );
+    }
+
+    const nextStatus: WorkflowTaskStatus =
+      initialTask.writeAccessRequired && initialTask.requiresApproval
+        ? 'awaiting_approval'
+        : 'ready';
+
+    await this.deps.workflowManager.incrementTaskRetry(workflowId, taskId, reason, {
+      failureKind: null,
+    });
+    await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, nextStatus, {
       reason: `Retry scheduled: ${reason}`,
       error: null,
+      blockedReasonKind: null,
+      lastFailureKind: null,
     });
     const wf = await this.deps.workflowManager.getOrThrow(workflowId);
     if (wf.status === 'failed') {
@@ -551,6 +580,14 @@ export class OrchestratorService {
     dag.topologicalOrder.forEach((id, index) => topoIndex.set(id, index));
 
     let madeCascadingProgress = false;
+
+    // Step A0: Unblock dependency-blocked tasks whose upstream dependencies have all completed
+    const { workflow: unblockedWf, unblockedTaskIds } =
+      await this.deps.workflowManager.unblockDependencyTasks(workflowId);
+    if (unblockedTaskIds.length > 0) {
+      wf = unblockedWf;
+      madeCascadingProgress = true;
+    }
 
     // Step A: Propagate upstream failure/block/cancel in topological order
     for (const taskId of dag.topologicalOrder) {

@@ -538,6 +538,10 @@ export class WorkflowManager {
 
       const fromStatus = wf.status;
       wf.status = toStatus;
+      if (toStatus === 'running' && fromStatus === 'failed') {
+        wf.completedAt = null;
+        wf.finalReport = null;
+      }
       if (toStatus === 'completed' || toStatus === 'failed' || toStatus === 'cancelled') {
         wf.completedAt = new Date().toISOString();
       }
@@ -1114,6 +1118,83 @@ export class WorkflowManager {
       scheduled: result.scheduled,
       nextStatus: result.nextStatus,
     };
+  }
+
+  /**
+   * Atomically unblocks tasks whose blockedReasonKind is 'dependency' once all
+   * of their upstream dependencies have reached 'completed', preserving DAG order.
+   */
+  async unblockDependencyTasks(
+    workflowId: string,
+  ): Promise<{ workflow: WorkflowRecord; unblockedTaskIds: string[] }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      const dag = validateTaskDependencyGraph(existing.tasks);
+      if (!dag.valid) {
+        throw new Error(`Workflow DAG is invalid: ${dag.errors.join('; ')}`);
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const unblockedTaskIds: string[] = [];
+
+      for (const taskId of dag.topologicalOrder) {
+        const task = draft.tasks.find((t) => t.id === taskId);
+        if (
+          !task ||
+          task.status !== 'blocked' ||
+          task.blockedReasonKind !== 'dependency' ||
+          task.dependencies.length === 0
+        ) {
+          continue;
+        }
+
+        const allDepsCompleted = task.dependencies.every((depId) => {
+          const dep = draft.tasks.find((t) => t.id === depId);
+          return dep?.status === 'completed';
+        });
+        if (!allDepsCompleted) {
+          continue;
+        }
+
+        assertValidTaskTransition(task.id, task.status, 'pending');
+        task.status = 'pending';
+        task.blockedReasonKind = null;
+        task.error = null;
+        task.completedAt = null;
+        unblockedTaskIds.push(task.id);
+        this.appendEvent(
+          draft,
+          'task_unblocked',
+          `Dependencies satisfied; unblocked "${task.title}" to pending.`,
+          task.id,
+        );
+      }
+
+      if (unblockedTaskIds.length === 0) {
+        return { workflow: this.cloneWorkflow(existing), unblockedTaskIds: [] };
+      }
+
+      draft.updatedAt = new Date().toISOString();
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, unblockedTaskIds };
+    });
   }
 
   async setFinalReport(
