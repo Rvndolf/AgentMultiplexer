@@ -483,4 +483,109 @@ describe('Phase 4 Milestone 4 Stage D — Persisted Workflow Recovery After Rest
     expect(recovered.tasks[0]?.executionRunId).toBeNull();
     expect(recovered.tasks[0]?.nativeSessionId).toBeNull();
   });
+
+  it('M4-04: resumes a crashed-during-reconciliation workflow on next startup without duplicating disk mutations or recovery events', async () => {
+    const { dir, project, workflowManager } = await createRestartableEnv();
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Crash During Reconciliation',
+      objective: 'Resume ready task after crash between write and dispatch',
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wf.id);
+    await workflowManager.transitionWorkflowStatus(wf.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wf.id, 't1', 'ready');
+    await workflowManager.transitionTaskStatus(wf.id, 't1', 'assigned');
+    await workflowManager.transitionTaskStatus(wf.id, 't1', 'running');
+
+    // Startup #1: writes reconciled state to disk, then fails/crashes before dispatch
+    const startup1 = await createRestartableEnv(dir);
+    vi.spyOn(startup1.orchestrator, 'resumeRecoveredWorkflow').mockRejectedValueOnce(
+      new Error('Simulated crash before dispatch'),
+    );
+    const firstSummary = await startup1.recovery.reconcileOnStartup({
+      autoResumeWorkflows: true,
+    });
+    expect(firstSummary.reconciledWorkflows).toBe(1);
+    expect(firstSummary.resumedWorkflowIds).toEqual([]);
+
+    const mid = await startup1.workflowManager.getOrThrow(wf.id);
+    expect(mid.status).toBe('running');
+    expect(mid.tasks[0]?.status).toBe('ready');
+    expect(mid.tasks[0]?.retryCount).toBe(1);
+    const initialRecoveredEvents = mid.history.filter((e) => e.type === 'workflow_recovered').length;
+    expect(initialRecoveredEvents).toBe(1);
+
+    // Startup #2: must detect needsResume=true, resume without mutating disk or adding duplicate events
+    const startup2 = await createRestartableEnv(dir);
+    const started = createDeferred<void>();
+    const gate = createDeferred<TaskDispatchOutcome>();
+    let dispatches = 0;
+    startup2.orchestrator.setDispatcher({
+      dispatch: async () => {
+        dispatches += 1;
+        started.resolve();
+        return gate.promise;
+      },
+    });
+
+    const secondSummary = await startup2.recovery.reconcileOnStartup({
+      autoResumeWorkflows: true,
+    });
+    expect(secondSummary.reconciledWorkflows).toBe(0);
+    expect(secondSummary.resumedWorkflowIds).toEqual([wf.id]);
+    await started.promise;
+    expect(dispatches).toBe(1);
+
+    // Startup #3 while live in-flight must not duplicate execution or events
+    const thirdSummary = await startup2.recovery.reconcileOnStartup({
+      autoResumeWorkflows: true,
+    });
+    expect(thirdSummary.reconciledWorkflows).toBe(0);
+    expect(thirdSummary.resumedWorkflowIds).toEqual([]);
+    expect(dispatches).toBe(1);
+
+    gate.resolve({ status: 'completed', report: makeReport('t1') });
+    const done = await startup2.orchestrator.waitForWorkflowCompletion(wf.id);
+    expect(done.status).toBe('completed');
+    expect(done.tasks[0]?.retryCount).toBe(1);
+    expect(done.history.filter((e) => e.type === 'workflow_recovered')).toHaveLength(1);
+  });
+
+  it('M4-08B & M4-09A: coalesces concurrent reconcileOnStartup calls, clears rejected single-flight state, and attributes null providerId honestly', async () => {
+    const { dir, project, workflowManager } = await createRestartableEnv();
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Null Provider Attribution',
+      objective: 'Do not fabricate codex when assignedProviderId is null',
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wf.id);
+    await workflowManager.transitionWorkflowStatus(wf.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wf.id, 't1', 'ready');
+    await workflowManager.transitionTaskStatus(wf.id, 't1', 'assigned');
+
+    const restarted = await createRestartableEnv(dir);
+    const listAllSpy = vi.spyOn(restarted.workflowManager, 'listAll');
+
+    // Simulate transient error first -> must reject and clear inFlightReconcile
+    listAllSpy.mockRejectedValueOnce(new Error('Disk temporarily unavailable'));
+    await expect(restarted.recovery.reconcileOnStartup()).rejects.toThrow(
+      'Disk temporarily unavailable',
+    );
+
+    // Concurrent calls after failure share single-flight listAll() and succeed
+    listAllSpy.mockClear();
+    const [sumA, sumB] = await Promise.all([
+      restarted.recovery.reconcileOnStartup(),
+      restarted.recovery.reconcileOnStartup(),
+    ]);
+    expect(listAllSpy).toHaveBeenCalledTimes(1);
+    expect(sumA).toEqual(sumB);
+
+    const reconciled = await restarted.workflowManager.getOrThrow(wf.id);
+    const report = reconciled.tasks[0]?.report;
+    expect(report?.providerId).toBe('unknown');
+    expect(report?.evidence).toContain('providerAttributed=false');
+  });
 });

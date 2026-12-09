@@ -121,6 +121,7 @@ export interface WorkflowRecoveryReport {
   previousStatus: WorkflowStatus;
   newStatus: WorkflowStatus;
   reconciled: boolean;
+  needsResume?: boolean;
   resumed: boolean;
   taskActions: TaskRecoveryActionRecord[];
   summary: string;

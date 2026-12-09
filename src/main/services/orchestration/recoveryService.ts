@@ -131,6 +131,7 @@ function buildRecoveryFinalReport(
 export class RecoveryService {
   private readonly logger = new AppLogger('orchestration:recovery');
   private readonly defaultPolicy: WorkflowRecoveryPolicy;
+  private inFlightReconcile: Promise<StartupRecoverySummary> | null = null;
 
   constructor(private readonly deps: RecoveryServiceDependencies) {
     this.defaultPolicy = {
@@ -140,6 +141,22 @@ export class RecoveryService {
   }
 
   async reconcileOnStartup(
+    policyOverride?: Partial<WorkflowRecoveryPolicy>,
+  ): Promise<StartupRecoverySummary> {
+    if (this.inFlightReconcile) {
+      return this.inFlightReconcile;
+    }
+
+    const promise = this.runReconcileOnStartup(policyOverride).finally(() => {
+      if (this.inFlightReconcile === promise) {
+        this.inFlightReconcile = null;
+      }
+    });
+    this.inFlightReconcile = promise;
+    return promise;
+  }
+
+  private async runReconcileOnStartup(
     policyOverride?: Partial<WorkflowRecoveryPolicy>,
   ): Promise<StartupRecoverySummary> {
     const policy: WorkflowRecoveryPolicy = {
@@ -160,6 +177,7 @@ export class RecoveryService {
           previousStatus: candidate.status,
           newStatus: candidate.status,
           reconciled: false,
+          needsResume: false,
           resumed: false,
           taskActions: [],
           summary: `Skipped ${candidate.status} workflow.`,
@@ -183,7 +201,7 @@ export class RecoveryService {
       }
 
       if (
-        report.reconciled &&
+        report.needsResume &&
         policy.autoResumeWorkflows &&
         reconciledWf.status === 'running' &&
         this.deps.orchestratorService
@@ -209,6 +227,31 @@ export class RecoveryService {
       resumedWorkflowIds,
       reports,
     };
+  }
+
+  private hasRunnableTask(wf: WorkflowRecord): boolean {
+    return wf.tasks.some((t) => {
+      if (t.status === 'ready') {
+        return !(t.writeAccessRequired && t.requiresApproval);
+      }
+      if (t.status === 'pending') {
+        return t.dependencies.every((depId) => {
+          const dep = wf.tasks.find((d) => d.id === depId);
+          return dep?.status === 'completed';
+        });
+      }
+      if (
+        t.status === 'blocked' &&
+        t.blockedReasonKind === 'dependency' &&
+        t.dependencies.length > 0
+      ) {
+        return t.dependencies.every((depId) => {
+          const dep = wf.tasks.find((d) => d.id === depId);
+          return dep?.status === 'completed';
+        });
+      }
+      return false;
+    });
   }
 
   private reconcileWorkflowDraft(
@@ -357,7 +400,7 @@ export class RecoveryService {
 
       const interruptedReport = agentReportSchema.parse({
         taskId: task.id,
-        providerId: task.assignedProviderId ?? 'codex',
+        providerId: task.assignedProviderId ?? 'unknown',
         summary: interruptedMessage,
         filesModified: [],
         commandsExecuted: [],
@@ -368,6 +411,7 @@ export class RecoveryService {
         durationMs: 0,
         evidence: [
           `interruptedFromStatus=${prevTaskStatus}`,
+          ...(task.assignedProviderId ? [] : ['providerAttributed=false']),
           ...(prevRunId ? [`previousExecutionRunId=${prevRunId}`] : []),
           ...(prevSessionId ? [`previousNativeSessionId=${prevSessionId}`] : []),
         ],
@@ -529,15 +573,22 @@ export class RecoveryService {
         'Workflow reconciled after application restart and paused pending explicit resume.',
       );
     } else if (!mutated && wf.recoveredAt) {
+      const needsResume =
+        wf.status === 'running' &&
+        policy.autoResumeWorkflows &&
+        Boolean(this.deps.orchestratorService) &&
+        !hasLiveInFlightTask &&
+        this.hasRunnableTask(wf);
       return {
         workflowId: wf.id,
         projectId: wf.projectId,
         previousStatus,
         newStatus: wf.status,
         reconciled: false,
+        needsResume,
         resumed: false,
         taskActions,
-        summary: `Workflow "${wf.title}" was already recovered; skipped.`,
+        summary: `Workflow "${wf.title}" was already recovered; skipped disk mutation.`,
         recoveredAt: wf.recoveredAt,
       };
     } else {
@@ -550,12 +601,20 @@ export class RecoveryService {
       );
     }
 
+    const needsResume =
+      wf.status === 'running' &&
+      policy.autoResumeWorkflows &&
+      Boolean(this.deps.orchestratorService) &&
+      !hasLiveInFlightTask &&
+      this.hasRunnableTask(wf);
+
     return {
       workflowId: wf.id,
       projectId: wf.projectId,
       previousStatus,
       newStatus: wf.status,
       reconciled: mutated,
+      needsResume,
       resumed: false,
       taskActions,
       summary: `Reconciled workflow "${wf.title}" (${previousStatus} -> ${wf.status}).`,
