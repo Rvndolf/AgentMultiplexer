@@ -1,6 +1,6 @@
 # Phase 4 — Central Orchestration, Coordinator & Deterministic Task Execution
 
-**Status**: `IN PROGRESS (Milestones 1–2 Complete on feat/phase-4-orchestration)`
+**Status**: `IN PROGRESS (Milestones 1–3 Complete on feat/phase-4-orchestration)`
 
 ---
 
@@ -21,7 +21,12 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
   - `src/main/services/orchestration/taskRouter.ts` (capability-, auth-, role-preference-, and workload-aware deterministic routing)
   - `src/main/services/orchestration/orchestratorService.ts` (topological scheduling with bounded progress tracking, parallel read-only dispatch up to `maxConcurrency`, hard limit of 1 concurrent write-capable task per project with sibling wakeup on early lock release, failure propagation, race-free cancellation, idempotent start/resume, timeouts, pause/resume, race-free completion/idle waiters, and `WorkflowFinalReport` generation)
 
-## 3. Remaining Scope (Milestones 3–5)
-- **Milestone 3**: Provider headless execution specs & `ExecutionManager` (managed child processes; interactive Dev Terminals remain user-owned). Integration requirement: wire `AccountManager.list(providerId)` into `OrchestratorService` to populate `accountIdsByProvider` in `TaskRouter.buildCandidatesFromEnvironments(...)`, and apply `AccountManager.buildProcessEnvOverrides(account)` in `ExecutionManager`.
+- **Milestone 3 (Headless Execution & Account Integration)**:
+  - `src/shared/types/execution.ts`, `src/main/platform/envHelper.ts` (`buildHeadlessEnv`), `src/main/services/logging/logger.ts` (expanded secret redaction)
+  - `src/main/services/agent/*Adapter.ts`: `buildHeadlessSpec()` for Antigravity (`agy` read-only `--mode plan --sandbox`, write disabled until independently verified), Codex (`codex exec --json` with stdin `-` and `read-only` / `workspace-write --approve-for-me`), and OpenCode (`opencode run --format json --standalone --archived`, XDG isolation, `--auto` strictly gated on write approval + `allowOpenCodeAutoApprove`)
+  - `src/main/services/agent/accountManager.ts`: `evaluateHeadlessAccountSelection()` (honors OpenCode `cli-profile-dir` XDG isolation; rejects unverified per-account isolation without silent fallback; allows CLI-managed default when `accountId` is `null`)
+  - `src/main/services/orchestration/headlessParsers.ts` & `src/main/services/orchestration/executionManager.ts`: dedicated child-process `TaskDispatcher` with cwd realpath containment, duplicate-run guard, `AbortSignal` `SIGTERM -> SIGKILL` process-tree escalation, bounded streaming & excerpts, and honest `AgentReport` synthesis
+
+## 3. Remaining Scope (Milestones 4–5)
 - **Milestone 4**: Evidence-based `ResultEvaluator` & bounded `RecoveryService` (including transitive downstream unblocking when retrying failed tasks, which is intentionally deferred from Milestone 2 `retryTask()`).
 - **Milestone 5**: IPC handlers, preload bridge, Orchestration Workspace / Plan Review / Coordinator Settings UI, E2E integration tests, and packaging verification.
