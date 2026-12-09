@@ -1,6 +1,6 @@
 # Phase 4 — Central Orchestration, Coordinator & Deterministic Task Execution
 
-**Status**: `IN PROGRESS (Milestones 1–3 Complete on feat/phase-4-orchestration)`
+**Status**: `IN PROGRESS (Milestones 1–4 Complete on feat/phase-4-orchestration)`
 
 ---
 
@@ -27,6 +27,12 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
   - `src/main/services/agent/accountManager.ts`: `evaluateHeadlessAccountSelection()` (honors OpenCode `cli-profile-dir` XDG isolation; rejects unverified per-account isolation without silent fallback; allows CLI-managed default when `accountId` is `null`)
   - `src/main/services/orchestration/headlessParsers.ts` & `src/main/services/orchestration/executionManager.ts`: dedicated child-process `TaskDispatcher` with cwd realpath containment, duplicate-run guard, `AbortSignal` `SIGTERM -> SIGKILL` process-tree escalation, bounded streaming & excerpts, and honest `AgentReport` synthesis
 
-## 3. Remaining Scope (Milestones 4–5)
-- **Milestone 4**: Evidence-based `ResultEvaluator` & bounded `RecoveryService` (including transitive downstream unblocking when retrying failed tasks, which is intentionally deferred from Milestone 2 `retryTask()`).
+- **Milestone 4 (Evaluation, Bounded Revision & Recovery)**:
+  - `src/main/services/orchestration/resultEvaluator.ts`: evidence-based `ResultEvaluator` (`TaskOutcomeEvaluator`) combining deterministic execution-integrity checks, structured `AcceptanceCriterion` verification (`file_exists` with `realpath` containment, `file_modified`, `command_executed`, `test_passed`, `output_contains`, `custom`), and optional provider-independent `CoordinatorAgentService` semantic evaluation (coordinator cannot override deterministic failures or failed exits).
+  - Bounded revision vs. retry accounting: `WorkflowManager.scheduleTaskRevision()` tracks `revisionCount`/`maxRevisions` independently from `retryCount`/`maxRetries`, archives prior reports/evaluations in `reportHistory`/`evaluationHistory`, preserves write-approval gates across revisions, and `OrchestratorService.classifyExecutionFailure()` ensures permanent capability/auth/approval/security failures are never auto-retried.
+  - Dependency recovery: `WorkflowManager.unblockDependencyTasks()` + Step A0 in `OrchestratorService.runSchedulingTick()` transitively unblock `blockedReasonKind: 'dependency'` tasks in topological order once all upstream dependencies reach `'completed'`, while `retryTask()` clears stale failure state and reopens `failed -> running` workflows.
+  - Persistence v2 migration & startup reconciliation: `CURRENT_WORKFLOW_SCHEMA_VERSION = 2`, `migrateWorkflowList()` in `orchestrationSchemas.ts`, `JsonStorageRepository` migration hook (rejecting unsupported newer `schemaVersion` values without wiping), and `RecoveryService.reconcileOnStartup()` (`src/main/services/orchestration/recoveryService.ts`) to idempotently reconcile interrupted tasks on restart without assuming old PIDs are alive or auto-approving write tasks.
+  - FSM refinements: `VALID_TASK_TRANSITIONS.failed` allows `['ready', 'awaiting_approval', 'cancelled']` and `VALID_WORKFLOW_TRANSITIONS.paused` allows `['running', 'failed', 'cancelled']`.
+
+## 3. Remaining Scope (Milestone 5)
 - **Milestone 5**: IPC handlers, preload bridge, Orchestration Workspace / Plan Review / Coordinator Settings UI, E2E integration tests, and packaging verification.
