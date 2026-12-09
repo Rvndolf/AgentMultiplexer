@@ -180,6 +180,29 @@ export class OrchestratorService {
     return `${workflowId}::${taskId}`;
   }
 
+  isTaskInFlight(workflowId: string, taskId: string): boolean {
+    return this.inFlightTaskKeys.has(this.taskKey(workflowId, taskId));
+  }
+
+  /**
+   * Resumes scheduling for a persisted workflow that was reconciled into
+   * 'running' state after application restart.
+   */
+  async resumeRecoveredWorkflow(workflowId: string): Promise<WorkflowRecord> {
+    if (!this.dispatcher) {
+      throw new Error('Cannot resume recovered workflow without a registered TaskDispatcher.');
+    }
+    const current = await this.deps.workflowManager.getOrThrow(workflowId);
+    if (current.status !== 'running') {
+      return current;
+    }
+    if (!this.cancellingWorkflows.has(workflowId)) {
+      this.activeWorkflowProjects.set(current.id, current.projectId);
+      await this.scheduleWorkflow(workflowId);
+    }
+    return this.deps.workflowManager.getOrThrow(workflowId);
+  }
+
   private countInFlightForWorkflow(workflowId: string): number {
     const prefix = `${workflowId}::`;
     let count = 0;

@@ -18,6 +18,7 @@ import type {
   WorkflowExecutionSettings,
   WorkflowFinalReport,
   WorkflowRecord,
+  WorkflowRecoveryReport,
   WorkflowStatus,
   WorkflowTaskStatus,
 } from '@shared/types';
@@ -48,7 +49,7 @@ export const VALID_WORKFLOW_TRANSITIONS: Record<WorkflowStatus, readonly Workflo
   draft: ['awaiting_approval', 'cancelled'],
   awaiting_approval: ['running', 'cancelled'],
   running: ['paused', 'completed', 'failed', 'cancelled'],
-  paused: ['running', 'cancelled'],
+  paused: ['running', 'failed', 'cancelled'],
   completed: [],
   failed: ['running', 'cancelled'],
   cancelled: [],
@@ -287,6 +288,21 @@ export class WorkflowManager {
       }
       return list.map((wf) => this.cloneWorkflow(wf));
     });
+  }
+
+  async listAll(): Promise<WorkflowRecord[]> {
+    const entries = await fs.readdir(this.workflowsDir()).catch(() => []);
+    const projectFiles = entries.filter((entry) => entry.endsWith('.json')).sort();
+    const results: WorkflowRecord[] = [];
+    for (const entry of projectFiles) {
+      const safeProjectId = entry.slice(0, -'.json'.length);
+      if (!safeProjectId) {
+        continue;
+      }
+      const list = await this.listByProject(safeProjectId);
+      results.push(...list);
+    }
+    return results;
   }
 
   async get(projectId: string, workflowId: string): Promise<WorkflowRecord | null> {
@@ -1206,5 +1222,44 @@ export class WorkflowManager {
       wf.finalReport = validated;
     });
     return workflow;
+  }
+
+  /**
+   * Atomically reconciles a persisted workflow during startup recovery.
+   * When mutator returns null, no disk write or update notification is emitted.
+   */
+  async reconcilePersistedWorkflow(
+    workflowId: string,
+    mutator: (workflow: WorkflowRecord) => WorkflowRecoveryReport | null,
+  ): Promise<{ workflow: WorkflowRecord; report: WorkflowRecoveryReport | null }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      const draft = this.cloneWorkflow(existing);
+      const report = mutator(draft);
+      if (!report || !report.reconciled) {
+        return { workflow: this.cloneWorkflow(existing), report };
+      }
+
+      draft.updatedAt = new Date().toISOString();
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, report };
+    });
   }
 }
