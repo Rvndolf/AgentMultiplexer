@@ -345,6 +345,9 @@ export class AnthropicCoordinator implements CoordinatorProvider {
     });
     const modelId = request.modelId?.trim() || config.modelId;
     const start = Date.now();
+    let billedInputTokens = 0;
+    let billedOutputTokens = 0;
+    let usageRecorded = false;
 
     try {
       const response = await client.messages.create({
@@ -376,6 +379,9 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         ],
       });
 
+      billedInputTokens = response.usage?.input_tokens ?? 0;
+      billedOutputTokens = response.usage?.output_tokens ?? 0;
+
       const toolBlock = response.content.find(
         (block) => block.type === 'tool_use' && block.name === 'submit_workflow_plan',
       );
@@ -396,19 +402,17 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         );
       }
 
-      const inputTokens = response.usage?.input_tokens ?? 0;
-      const outputTokens = response.usage?.output_tokens ?? 0;
       const usage: CoordinatorUsageRecord = {
         id: crypto.randomUUID(),
         providerId: this.id,
         modelId,
         operation: 'plan',
-        inputTokens,
-        outputTokens,
+        inputTokens: billedInputTokens,
+        outputTokens: billedOutputTokens,
         estimatedCostUsd: estimateCoordinatorCostUsd(
           modelId,
-          inputTokens,
-          outputTokens,
+          billedInputTokens,
+          billedOutputTokens,
           config.pricingOverrides,
         ),
         durationMs: Date.now() - start,
@@ -417,6 +421,7 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         timestamp: new Date().toISOString(),
       };
       await this.deps.usageService.recordUsage(usage);
+      usageRecorded = true;
 
       return { payload: parsed.data, usage };
     } catch (error) {
@@ -426,19 +431,29 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         modelId,
         error: normalized.message,
       });
-      await this.deps.usageService.recordUsage({
-        id: crypto.randomUUID(),
-        providerId: this.id,
-        modelId,
-        operation: 'plan',
-        inputTokens: 0,
-        outputTokens: 0,
-        estimatedCostUsd: null,
-        durationMs: Date.now() - start,
-        success: false,
-        errorCode: normalized.code,
-        timestamp: new Date().toISOString(),
-      });
+      if (!usageRecorded) {
+        await this.deps.usageService.recordUsage({
+          id: crypto.randomUUID(),
+          providerId: this.id,
+          modelId,
+          operation: 'plan',
+          inputTokens: billedInputTokens,
+          outputTokens: billedOutputTokens,
+          estimatedCostUsd:
+            billedInputTokens > 0 || billedOutputTokens > 0
+              ? estimateCoordinatorCostUsd(
+                  modelId,
+                  billedInputTokens,
+                  billedOutputTokens,
+                  config.pricingOverrides,
+                )
+              : null,
+          durationMs: Date.now() - start,
+          success: false,
+          errorCode: normalized.code,
+          timestamp: new Date().toISOString(),
+        });
+      }
       throw normalized;
     }
   }
@@ -451,6 +466,9 @@ export class AnthropicCoordinator implements CoordinatorProvider {
     });
     const modelId = request.modelId?.trim() || config.modelId;
     const start = Date.now();
+    let billedInputTokens = 0;
+    let billedOutputTokens = 0;
+    let usageRecorded = false;
 
     try {
       const response = await client.messages.create({
@@ -480,6 +498,9 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         ],
       });
 
+      billedInputTokens = response.usage?.input_tokens ?? 0;
+      billedOutputTokens = response.usage?.output_tokens ?? 0;
+
       const toolBlock = response.content.find(
         (block) => block.type === 'tool_use' && block.name === 'submit_task_evaluation',
       );
@@ -500,19 +521,17 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         );
       }
 
-      const inputTokens = response.usage?.input_tokens ?? 0;
-      const outputTokens = response.usage?.output_tokens ?? 0;
       const usage: CoordinatorUsageRecord = {
         id: crypto.randomUUID(),
         providerId: this.id,
         modelId,
         operation: 'evaluate',
-        inputTokens,
-        outputTokens,
+        inputTokens: billedInputTokens,
+        outputTokens: billedOutputTokens,
         estimatedCostUsd: estimateCoordinatorCostUsd(
           modelId,
-          inputTokens,
-          outputTokens,
+          billedInputTokens,
+          billedOutputTokens,
           config.pricingOverrides,
         ),
         durationMs: Date.now() - start,
@@ -521,6 +540,7 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         timestamp: new Date().toISOString(),
       };
       await this.deps.usageService.recordUsage(usage);
+      usageRecorded = true;
 
       return { payload: parsed.data, usage };
     } catch (error) {
@@ -530,19 +550,29 @@ export class AnthropicCoordinator implements CoordinatorProvider {
         modelId,
         error: normalized.message,
       });
-      await this.deps.usageService.recordUsage({
-        id: crypto.randomUUID(),
-        providerId: this.id,
-        modelId,
-        operation: 'evaluate',
-        inputTokens: 0,
-        outputTokens: 0,
-        estimatedCostUsd: null,
-        durationMs: Date.now() - start,
-        success: false,
-        errorCode: normalized.code,
-        timestamp: new Date().toISOString(),
-      });
+      if (!usageRecorded) {
+        await this.deps.usageService.recordUsage({
+          id: crypto.randomUUID(),
+          providerId: this.id,
+          modelId,
+          operation: 'evaluate',
+          inputTokens: billedInputTokens,
+          outputTokens: billedOutputTokens,
+          estimatedCostUsd:
+            billedInputTokens > 0 || billedOutputTokens > 0
+              ? estimateCoordinatorCostUsd(
+                  modelId,
+                  billedInputTokens,
+                  billedOutputTokens,
+                  config.pricingOverrides,
+                )
+              : null,
+          durationMs: Date.now() - start,
+          success: false,
+          errorCode: normalized.code,
+          timestamp: new Date().toISOString(),
+        });
+      }
       throw normalized;
     }
   }

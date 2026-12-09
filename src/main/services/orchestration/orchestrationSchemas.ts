@@ -240,12 +240,12 @@ export const workflowRecordSchema = z
 export const VALID_TASK_TRANSITIONS: Record<WorkflowTaskStatus, readonly WorkflowTaskStatus[]> = {
   pending: ['ready', 'blocked', 'awaiting_approval', 'cancelled'],
   ready: ['awaiting_approval', 'assigned', 'blocked', 'cancelled'],
-  awaiting_approval: ['ready', 'assigned', 'cancelled'],
+  awaiting_approval: ['pending', 'ready', 'assigned', 'blocked', 'cancelled'],
   assigned: ['running', 'ready', 'failed', 'cancelled'],
   running: ['evaluating', 'failed', 'blocked', 'cancelled'],
-  evaluating: ['completed', 'revision_required', 'failed', 'blocked'],
-  revision_required: ['ready', 'awaiting_approval', 'failed', 'cancelled'],
-  blocked: ['ready', 'awaiting_approval', 'failed', 'cancelled'],
+  evaluating: ['completed', 'revision_required', 'failed', 'blocked', 'cancelled'],
+  revision_required: ['pending', 'ready', 'awaiting_approval', 'failed', 'cancelled'],
+  blocked: ['pending', 'ready', 'awaiting_approval', 'failed', 'cancelled'],
   failed: ['ready', 'cancelled'],
   completed: [],
   cancelled: [],
@@ -306,7 +306,13 @@ export function validateTaskDependencyGraph(
   }
 
   for (const task of tasks) {
+    const seenDeps = new Set<string>();
     for (const depId of task.dependencies) {
+      if (seenDeps.has(depId)) {
+        errors.push(`Task "${task.id}" lists duplicate dependency "${depId}".`);
+        continue;
+      }
+      seenDeps.add(depId);
       if (depId === task.id) {
         errors.push(`Task "${task.id}" cannot depend on itself.`);
       } else if (!taskIds.has(depId)) {
@@ -464,7 +470,7 @@ export function buildDraftWorkflowFromPlan(params: {
   };
 
   const tasks: OrchestratedTask[] = validation.plan.tasks.map((taskInput) => {
-    const requiresApproval = taskInput.writeAccessRequired || settings.requireApprovalBeforeRun;
+    const requiresApproval = taskInput.writeAccessRequired;
     return {
       id: taskInput.id,
       workflowId,
@@ -473,7 +479,7 @@ export function buildDraftWorkflowFromPlan(params: {
       description: taskInput.description,
       roleId: taskInput.roleId,
       priority: taskInput.priority,
-      status: taskInput.writeAccessRequired ? 'awaiting_approval' : 'pending',
+      status: 'pending',
       dependencies: [...taskInput.dependencies],
       acceptanceCriteria: [...taskInput.acceptanceCriteria],
       requiresApproval,

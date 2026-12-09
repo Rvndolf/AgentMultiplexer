@@ -16,6 +16,31 @@ const KEY_CONTEXT_FILES = [
   'docs/ARCHITECTURE.md',
 ];
 
+function truncateUtf8ToByteLimit(
+  text: string,
+  maxBytes: number,
+): { content: string; sizeBytes: number; truncated: boolean } {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) {
+    return { content: text, sizeBytes: buf.byteLength, truncated: false };
+  }
+  if (maxBytes <= 0) {
+    return { content: '', sizeBytes: 0, truncated: true };
+  }
+  let end = maxBytes;
+  if (end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+      end -= 1;
+    }
+  }
+  const content = buf.subarray(0, end).toString('utf8');
+  return {
+    content,
+    sizeBytes: Buffer.byteLength(content, 'utf8'),
+    truncated: true,
+  };
+}
+
 export interface BuildProjectContextOptions {
   objective?: string;
   relevantPaths?: string[];
@@ -144,6 +169,12 @@ export class ProjectContextManager {
       }
 
       try {
+        const isIgnored = await this.fileService.isIgnoredRelativePath(project.rootPath, relPath);
+        if (isIgnored) {
+          omittedFiles.push(relPath);
+          continue;
+        }
+
         const readResult = await this.fileService.readFile(
           project.id,
           project.rootPath,
@@ -156,26 +187,21 @@ export class ProjectContextManager {
 
         const remainingBudget = maxTotalBytes - totalBytes;
         const cap = Math.min(maxFileBytes, remainingBudget);
-        const rawBuf = Buffer.from(readResult.content, 'utf8');
-        let snippetContent = readResult.content;
-        let snippetTruncated = false;
-
-        if (rawBuf.byteLength > cap) {
-          snippetContent = rawBuf.subarray(0, cap).toString('utf8');
-          snippetTruncated = true;
+        const truncatedSnippet = truncateUtf8ToByteLimit(readResult.content, cap);
+        if (truncatedSnippet.truncated) {
           contentTruncated = true;
         }
 
-        const snippetBytes = Buffer.byteLength(snippetContent, 'utf8');
-        totalBytes += snippetBytes;
+        totalBytes += truncatedSnippet.sizeBytes;
         files.push({
           relativePath: readResult.relativePath,
-          content: snippetContent,
-          sizeBytes: snippetBytes,
-          truncated: snippetTruncated,
+          content: truncatedSnippet.content,
+          sizeBytes: truncatedSnippet.sizeBytes,
+          truncated: truncatedSnippet.truncated,
         });
       } catch {
-        // Ignore absent optional default files (e.g., docs/ARCHITECTURE.md)
+        // Omit invalid/confined paths or absent optional default files
+        omittedFiles.push(relPath);
       }
     }
 

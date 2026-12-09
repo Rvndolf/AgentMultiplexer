@@ -104,12 +104,21 @@ describe('Phase 4 Milestone 1 Orchestration Schemas & DAG Validation', () => {
     ]);
     expect(threeCycle.valid).toBe(false);
     expect(threeCycle.errors[0]).toContain('Circular dependency');
+
+    const dupDep = validateTaskDependencyGraph([
+      { id: 'a', dependencies: [] },
+      { id: 'b', dependencies: ['a', 'a'] },
+    ]);
+    expect(dupDep.valid).toBe(false);
+    expect(dupDep.errors[0]).toContain('duplicate dependency');
   });
 
   it('enforces valid and invalid task FSM transitions', () => {
     expect(isValidTaskTransition('pending', 'ready')).toBe(true);
     expect(isValidTaskTransition('running', 'evaluating')).toBe(true);
     expect(isValidTaskTransition('evaluating', 'revision_required')).toBe(true);
+    expect(isValidTaskTransition('evaluating', 'cancelled')).toBe(true);
+    expect(isValidTaskTransition('awaiting_approval', 'pending')).toBe(true);
     expect(isValidTaskTransition('completed', 'running')).toBe(false);
     expect(isValidTaskTransition('pending', 'completed')).toBe(false);
 
@@ -131,7 +140,10 @@ describe('Phase 4 Milestone 1 Orchestration Schemas & DAG Validation', () => {
     expect(coordDraft.status).toBe('awaiting_approval');
     expect(coordDraft.tasks).toHaveLength(3);
     expect(coordDraft.tasks[0]?.status).toBe('pending');
-    expect(coordDraft.tasks[1]?.status).toBe('awaiting_approval');
+    expect(coordDraft.tasks[0]?.requiresApproval).toBe(false);
+    expect(coordDraft.tasks[1]?.status).toBe('pending');
+    expect(coordDraft.tasks[1]?.requiresApproval).toBe(true);
+    expect(coordDraft.tasks[1]?.writeAccessRequired).toBe(true);
     expect(coordDraft.executionSettings.maxConcurrentWriteTasks).toBe(1);
 
     const manualDraft = buildManualDraftWorkflow({

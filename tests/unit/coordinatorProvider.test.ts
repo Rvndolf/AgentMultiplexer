@@ -249,15 +249,21 @@ describe('AnthropicCoordinator & CoordinatorUsageService (Mocked SDK)', () => {
               name: 'APIConnectionTimeoutError',
             });
           }
+          if (mode === 'bad_output') {
+            return {
+              content: [
+                {
+                  type: 'tool_use',
+                  name: 'submit_workflow_plan',
+                  input: { title: 'Broken', tasks: [] }, // invalid per Zod min(1)
+                },
+              ],
+              usage: { input_tokens: 320, output_tokens: 95 },
+            };
+          }
           return {
-            content: [
-              {
-                type: 'tool_use',
-                name: 'submit_workflow_plan',
-                input: { title: 'Broken', tasks: [] }, // invalid per Zod min(1)
-              },
-            ],
-            usage: { input_tokens: 10, output_tokens: 5 },
+            content: [], // missing tool_use block in evaluateResult
+            usage: { input_tokens: 140, output_tokens: 45 },
           };
         }),
       },
@@ -297,8 +303,62 @@ describe('AnthropicCoordinator & CoordinatorUsageService (Mocked SDK)', () => {
       code: 'INVALID_MODEL_OUTPUT',
     });
 
+    const badOutputRecords = await usage.listRecent(50, 'anthropic');
+    const lastPlanRecord = badOutputRecords[badOutputRecords.length - 1]!;
+    expect(badOutputRecords).toHaveLength(4);
+    expect(lastPlanRecord.success).toBe(false);
+    expect(lastPlanRecord.errorCode).toBe('INVALID_MODEL_OUTPUT');
+    expect(lastPlanRecord.inputTokens).toBe(320);
+    expect(lastPlanRecord.outputTokens).toBe(95);
+    expect(lastPlanRecord.estimatedCostUsd).toBeGreaterThan(0);
+
+    mode = 'timeout';
+    // Reuse a dedicated mode for missing tool block in evaluateResult
+    (mockClient.messages.create as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      content: [],
+      usage: { input_tokens: 140, output_tokens: 45 },
+    });
+    await expect(
+      anthropic.evaluateResult({
+        objective: 'Check evaluation usage capture',
+        task: {
+          id: 't1',
+          title: 'Task',
+          description: 'Desc',
+          roleId: 'researcher',
+          acceptanceCriteria: ['Done'],
+          writeAccessRequired: false,
+        },
+        report: {
+          taskId: 't1',
+          providerId: 'codex',
+          summary: 'Done',
+          filesModified: [],
+          commandsExecuted: [],
+          testResults: [],
+          unresolvedIssues: [],
+          completionStatus: 'reported_complete',
+          exitCode: 0,
+          durationMs: 100,
+          evidence: ['ok'],
+          rawOutputExcerpt: 'ok',
+          createdAt: '2026-12-09T00:00:00.000Z',
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_MODEL_OUTPUT' });
+
+    const recordsAfterEval = await usage.listRecent(50, 'anthropic');
+    expect(recordsAfterEval).toHaveLength(5);
+    const evalFailRecord = recordsAfterEval[4]!;
+    expect(evalFailRecord.operation).toBe('evaluate');
+    expect(evalFailRecord.inputTokens).toBe(140);
+    expect(evalFailRecord.outputTokens).toBe(45);
+    expect(evalFailRecord.estimatedCostUsd).toBeGreaterThan(0);
+
     const summary = await usage.getSummary('anthropic');
-    expect(summary.errorCount).toBe(4);
+    expect(summary.errorCount).toBe(5);
     expect(summary.rateLimitCount).toBe(1);
+    expect(summary.totalInputTokens).toBe(460);
+    expect(summary.totalOutputTokens).toBe(140);
   });
 });

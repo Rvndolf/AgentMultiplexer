@@ -34,12 +34,14 @@ describe('ProjectContextManager & CoordinatorAgentService', () => {
     const repoDir = path.join(dir, 'sample-repo');
     await fs.mkdir(path.join(repoDir, 'src'), { recursive: true });
     await fs.mkdir(path.join(repoDir, 'ignored_dir'), { recursive: true });
-    await fs.writeFile(path.join(repoDir, '.gitignore'), 'ignored_dir/\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, '.gitignore'), 'ignored_dir/\nlocal-secrets.json\n', 'utf8');
     await fs.writeFile(path.join(repoDir, 'package.json'), '{"name":"sample-repo"}\n', 'utf8');
     await fs.writeFile(path.join(repoDir, 'README.md'), '# Sample Repo\n', 'utf8');
     await fs.writeFile(path.join(repoDir, '.env'), 'SECRET_TOKEN=must_never_leak\n', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'local-secrets.json'), '{"apiKey":"ignored_secret"}\n', 'utf8');
     await fs.writeFile(path.join(repoDir, 'src', 'app.ts'), 'export const ok = true;\n'.repeat(100), 'utf8');
-    await fs.writeFile(path.join(repoDir, 'ignored_dir', 'noise.ts'), 'ignored', 'utf8');
+    await fs.writeFile(path.join(repoDir, 'src', 'utf8.ts'), 'const emoji = "🚀🔒✅";\n'.repeat(30), 'utf8');
+    await fs.writeFile(path.join(repoDir, 'ignored_dir', 'noise.ts'), 'export const ignoredSecret = 1;', 'utf8');
 
     const fileService = new ProjectFileService();
     const gitService = new ProjectGitService(fileService);
@@ -48,19 +50,33 @@ describe('ProjectContextManager & CoordinatorAgentService', () => {
 
     const contextManager = new ProjectContextManager(fileService, gitService);
     const snapshot = await contextManager.buildContext(project, {
-      relevantPaths: ['.env', 'src/app.ts'],
-      maxTotalBytes: 1200,
-      maxFileBytes: 600,
+      relevantPaths: [
+        '.env',
+        'ignored_dir/noise.ts',
+        'local-secrets.json',
+        '../outside.txt',
+        'src/utf8.ts',
+        'src/app.ts',
+      ],
+      maxTotalBytes: 1024,
+      maxFileBytes: 512,
     });
 
     expect(snapshot.directoryEntries).toContain('package.json');
     expect(snapshot.directoryEntries).not.toContain('ignored_dir/');
     expect(snapshot.directoryEntries).not.toContain('.env');
 
-    // .env must be blocked/omitted and secret content must never appear
+    // .env, .gitignore'd relevantPaths, and path traversal must be omitted without leaking
     expect(snapshot.omittedFiles).toContain('.env');
-    expect(JSON.stringify(snapshot)).not.toContain('must_never_leak');
-    expect(snapshot.totalBytes).toBeLessThanOrEqual(1200);
+    expect(snapshot.omittedFiles).toContain('ignored_dir/noise.ts');
+    expect(snapshot.omittedFiles).toContain('local-secrets.json');
+    expect(snapshot.omittedFiles).toContain('../outside.txt');
+    const serialized = JSON.stringify(snapshot);
+    expect(serialized).not.toContain('must_never_leak');
+    expect(serialized).not.toContain('ignored_secret');
+    expect(serialized).not.toContain('ignoredSecret');
+    expect(serialized).not.toContain('\uFFFD');
+    expect(snapshot.totalBytes).toBeLessThanOrEqual(1024);
     expect(snapshot.truncated).toBe(true);
   });
 
