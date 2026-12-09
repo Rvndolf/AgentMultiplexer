@@ -70,6 +70,7 @@ interface ActiveExecutionRun {
   summary: HeadlessExecutionRunSummary;
   abortController: AbortController;
   child: HeadlessChildProcess | null;
+  closed: boolean;
   terminatePromise: Promise<void> | null;
   exitedPromise: Promise<void>;
   resolveExited: () => void;
@@ -133,17 +134,34 @@ export class ExecutionManager implements TaskDispatcher {
       runs.map(async (run) => {
         run.abortController.abort('ExecutionManager disposed');
         await this.terminateActiveRun(run, graceMs);
-        await Promise.race([
-          run.exitedPromise,
-          new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, graceMs);
-            timer.unref?.();
-          }),
-        ]);
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            run.exitedPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, Math.min(graceMs, 250));
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) {
+            clearTimeout(timer);
+          }
+        }
       }),
     );
 
     this.activeRuns.clear();
+  }
+
+  private resolveAbortReason(external: AbortSignal, internal: AbortSignal): string {
+    if (typeof external.reason === 'string' && external.reason.trim()) {
+      return external.reason;
+    }
+    if (typeof internal.reason === 'string' && internal.reason.trim()) {
+      return internal.reason;
+    }
+    return 'Headless task execution cancelled.';
   }
 
   private emitEvent(event: NormalizedExecutionEvent): void {
@@ -156,15 +174,15 @@ export class ExecutionManager implements TaskDispatcher {
     }
   }
 
-  private buildTaskPrompt(context: TaskDispatchContext): string {
-    const { task, role, writeAccessApproved } = context;
+  private buildTaskPrompt(context: TaskDispatchContext, effectiveWriteApproved: boolean): string {
+    const { task, role } = context;
     const sections = [
       `Task Context: ${task.title}`,
       `Role: ${role.name}`,
       `Role Instructions:\n${role.systemInstructions}`,
       `Task Description:\n${task.description}`,
       `Acceptance Criteria:\n${task.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
-      writeAccessApproved
+      effectiveWriteApproved
         ? 'Execution Boundary: Write access has been explicitly approved for this task within the project workspace.'
         : 'Execution Boundary: READ-ONLY mode. Do not modify files, write to disk, or run destructive commands.',
     ];
@@ -228,32 +246,59 @@ export class ExecutionManager implements TaskDispatcher {
   }
 
   private async terminateActiveRun(run: ActiveExecutionRun, graceMs: number): Promise<void> {
+    if (!run.child && run.summary.pid === null) {
+      return;
+    }
     if (run.terminatePromise) {
       return run.terminatePromise;
     }
 
     run.terminatePromise = (async () => {
-      const pid = run.summary.pid;
-      if (!pid || !this.processOps.isAlive(pid)) {
+      if (run.closed) {
         return;
       }
 
-      await this.processOps.terminateTree(pid, 'SIGTERM');
-
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      await Promise.race([
-        run.exitedPromise,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, graceMs);
-          timer.unref?.();
-        }),
-      ]);
-      if (timer) {
-        clearTimeout(timer);
+      const pid = run.summary.pid;
+      if (pid !== null) {
+        // On POSIX, target the process group (-pid) even if the direct parent exited so grandchildren are killed.
+        if (this.platform !== 'win32' || this.processOps.isAlive(pid)) {
+          await this.processOps.terminateTree(pid, 'SIGTERM');
+        }
+      } else if (run.child) {
+        try {
+          run.child.kill('SIGTERM');
+        } catch {
+          // Ignore if child already exited.
+        }
       }
 
-      if (this.processOps.isAlive(pid)) {
-        await this.processOps.terminateTree(pid, 'SIGKILL');
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          run.exitedPromise,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, graceMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      }
+
+      if (!run.closed) {
+        if (pid !== null) {
+          if (this.platform !== 'win32' || this.processOps.isAlive(pid)) {
+            await this.processOps.terminateTree(pid, 'SIGKILL');
+          }
+        } else if (run.child) {
+          try {
+            run.child.kill('SIGKILL');
+          } catch {
+            // Ignore if child already exited.
+          }
+        }
       }
     })();
 
@@ -265,12 +310,14 @@ export class ExecutionManager implements TaskDispatcher {
   ): { push: (chunk: Buffer | string) => void; flush: () => void } {
     const decoder = new StringDecoder('utf8');
     let buffered = '';
+    let bufferedBytes = 0;
     let droppingOversized = false;
 
     const emitBounded = (rawLine: string): void => {
       const clean = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      if (clean.length > MAX_LINE_BYTES) {
-        onLine(`${clean.slice(0, MAX_LINE_BYTES)} [TRUNCATED]`);
+      if (Buffer.byteLength(clean, 'utf8') > MAX_LINE_BYTES) {
+        const sliced = Buffer.from(clean, 'utf8').subarray(0, MAX_LINE_BYTES).toString('utf8');
+        onLine(`${sliced} [TRUNCATED]`);
       } else {
         onLine(clean);
       }
@@ -286,27 +333,35 @@ export class ExecutionManager implements TaskDispatcher {
           if (text[i] === '\n') {
             const segment = text.slice(start, i);
             if (!droppingOversized) {
-              buffered += segment;
-              emitBounded(buffered);
+              const segBytes = Buffer.byteLength(segment, 'utf8');
+              if (bufferedBytes + segBytes > MAX_LINE_BYTES) {
+                const room = Math.max(0, MAX_LINE_BYTES - bufferedBytes);
+                const clipped = Buffer.from(segment, 'utf8').subarray(0, room).toString('utf8');
+                emitBounded(`${buffered}${clipped} [TRUNCATED]`);
+              } else {
+                emitBounded(`${buffered}${segment}`);
+              }
             } else {
               emitBounded(`${buffered} [TRUNCATED]`);
               droppingOversized = false;
             }
             buffered = '';
+            bufferedBytes = 0;
             start = i + 1;
           }
         }
 
         const remainder = text.slice(start);
-        if (remainder) {
-          if (!droppingOversized) {
-            if (buffered.length + remainder.length > MAX_LINE_BYTES) {
-              const room = Math.max(0, MAX_LINE_BYTES - buffered.length);
-              buffered += remainder.slice(0, room);
-              droppingOversized = true;
-            } else {
-              buffered += remainder;
-            }
+        if (remainder && !droppingOversized) {
+          const remBytes = Buffer.byteLength(remainder, 'utf8');
+          if (bufferedBytes + remBytes > MAX_LINE_BYTES) {
+            const room = Math.max(0, MAX_LINE_BYTES - bufferedBytes);
+            buffered += Buffer.from(remainder, 'utf8').subarray(0, room).toString('utf8');
+            bufferedBytes = Buffer.byteLength(buffered, 'utf8');
+            droppingOversized = true;
+          } else {
+            buffered += remainder;
+            bufferedBytes += remBytes;
           }
         }
       },
@@ -318,6 +373,7 @@ export class ExecutionManager implements TaskDispatcher {
         if (buffered.length > 0) {
           emitBounded(droppingOversized ? `${buffered} [TRUNCATED]` : buffered);
           buffered = '';
+          bufferedBytes = 0;
           droppingOversized = false;
         }
       },
@@ -336,6 +392,8 @@ export class ExecutionManager implements TaskDispatcher {
     warnings: string[];
     error: string | null;
     rawOutputExcerpt: string;
+    permissionMode?: string | null;
+    expandedCommands?: string[];
   }): AgentReport {
     const completionStatus: AgentReport['completionStatus'] =
       params.status === 'completed'
@@ -351,6 +409,12 @@ export class ExecutionManager implements TaskDispatcher {
 
     const summary = scrubSensitiveStrings(summaryRaw).slice(0, 7900) || `Task ${params.taskId} ${params.status}.`;
     const evidence: string[] = [`exitCode=${params.exitCode ?? 'null'}`, `durationMs=${params.durationMs}`];
+    if (params.permissionMode) {
+      evidence.push(`permissionMode=${params.permissionMode}`);
+    }
+    if (params.expandedCommands && params.expandedCommands.length > 0) {
+      evidence.push(`expandedCommands=${params.expandedCommands.join(',')}`);
+    }
     if (params.commandsExecuted.length > 0) {
       evidence.push(`commands=${params.commandsExecuted.length}`);
     }
@@ -385,111 +449,6 @@ export class ExecutionManager implements TaskDispatcher {
       );
     }
 
-    if (context.signal.aborted) {
-      return {
-        status: 'cancelled',
-        error: 'Task cancelled before headless execution started.',
-      };
-    }
-
-    const cwdCheck = await this.validateWorkingDirectory(
-      context.projectRootPath,
-      context.projectRootPath,
-    );
-    if (!cwdCheck.ok) {
-      return {
-        status: 'blocked',
-        error: cwdCheck.reason,
-      };
-    }
-
-    let account: AccountProfile | null = null;
-    if (context.accountId !== null) {
-      try {
-        account = await this.deps.accountManager.getOrThrow(context.accountId);
-      } catch (error) {
-        return {
-          status: 'blocked',
-          error: error instanceof Error ? error.message : `Account not found: ${context.accountId}`,
-        };
-      }
-      if (account.providerId !== context.providerId) {
-        return {
-          status: 'blocked',
-          error: `Requested account "${account.id}" belongs to provider "${account.providerId}", not "${context.providerId}".`,
-        };
-      }
-    }
-
-    const accountSelection = this.deps.accountManager.evaluateHeadlessAccountSelection(account);
-    if (!accountSelection.supported) {
-      return {
-        status: 'blocked',
-        error: accountSelection.reason,
-      };
-    }
-
-    const dirPrep = await this.ensureProfileDirectories(accountSelection.envOverrides);
-    if (!dirPrep.ok) {
-      return {
-        status: 'failed',
-        error: dirPrep.reason,
-      };
-    }
-
-    const adapter = this.deps.providerRegistry.get(context.providerId);
-    if (!adapter || !adapter.buildHeadlessSpec) {
-      return {
-        status: 'blocked',
-        error: `Provider "${context.providerId}" does not support headless execution.`,
-      };
-    }
-
-    const prefs = this.deps.preferencesService
-      ? await this.deps.preferencesService.get().catch(() => null)
-      : null;
-    const customExecutablePath =
-      context.providerId === 'antigravity' ? prefs?.antigravityCliPath : undefined;
-
-    const hasGitDir = await fs
-      .stat(path.join(cwdCheck.realCwd, '.git'))
-      .then(() => true)
-      .catch(() => false);
-
-    let spec;
-    try {
-      spec = await adapter.buildHeadlessSpec({
-        workingDirectory: cwdCheck.realCwd,
-        prompt: this.buildTaskPrompt(context),
-        writeAccessRequired: context.task.writeAccessRequired,
-        writeAccessApproved: context.writeAccessApproved,
-        allowOpenCodeAutoApprove: context.workflow.executionSettings.allowOpenCodeAutoApprove,
-        timeoutMs: context.workflow.executionSettings.defaultTimeoutMs,
-        resumeNativeConversationId: context.task.nativeSessionId ?? undefined,
-        title: `${context.workflow.title}: ${context.task.title}`,
-        skipGitRepoCheck: !hasGitDir,
-        account,
-        accountEnvOverrides: accountSelection.envOverrides,
-        customExecutablePath,
-      });
-    } catch (error) {
-      if (error instanceof UnsupportedHeadlessExecutionError) {
-        return { status: 'blocked', error: error.message };
-      }
-      return {
-        status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-
-    if (this.platform === 'win32' && /\.(cmd|bat)$/i.test(spec.executable)) {
-      return {
-        status: 'blocked',
-        error:
-          'Cannot safely execute Windows batch shim (.cmd/.bat) without shell interpolation; configure the direct executable path.',
-      };
-    }
-
     const runId = crypto.randomUUID();
     const startedAtMs = Date.now();
     const startedAtIso = new Date(startedAtMs).toISOString();
@@ -504,17 +463,188 @@ export class ExecutionManager implements TaskDispatcher {
         workflowId: context.workflow.id,
         taskId: context.task.id,
         providerId: context.providerId,
-        accountId: account?.id ?? null,
+        accountId: context.accountId ?? null,
         nativeSessionId: null,
         pid: null,
         startedAt: startedAtIso,
       },
       abortController: new AbortController(),
       child: null,
+      closed: false,
       terminatePromise: null,
       exitedPromise,
       resolveExited,
     };
+
+    // Reserve synchronously before any await so concurrent dispatches cannot race
+    this.activeRuns.set(key, run);
+
+    const onSetupAbort = (): void => {
+      run.abortController.abort(context.signal.reason ?? 'Aborted');
+    };
+    context.signal.addEventListener('abort', onSetupAbort, { once: true });
+
+    const releaseBeforeSpawn = (): void => {
+      context.signal.removeEventListener('abort', onSetupAbort);
+      run.closed = true;
+      this.activeRuns.delete(key);
+      run.resolveExited();
+    };
+
+    let spec;
+    let account: AccountProfile | null = null;
+    try {
+      if (context.signal.aborted || run.abortController.signal.aborted) {
+        releaseBeforeSpawn();
+        return {
+          status: 'cancelled',
+          executionRunId: runId,
+          error: this.resolveAbortReason(context.signal, run.abortController.signal),
+        };
+      }
+
+      if (
+        context.task.writeAccessRequired &&
+        (context.task.requiresApproval || !context.writeAccessApproved)
+      ) {
+        releaseBeforeSpawn();
+        return {
+          status: 'blocked',
+          executionRunId: runId,
+          error: `Write-capable task "${context.task.id}" cannot execute without explicit write approval.`,
+        };
+      }
+
+      const effectiveWriteApproved =
+        context.task.writeAccessRequired &&
+        !context.task.requiresApproval &&
+        context.writeAccessApproved;
+
+      const targetCwd = context.workingDirectory ?? context.projectRootPath;
+      const cwdCheck = await this.validateWorkingDirectory(context.projectRootPath, targetCwd);
+      if (!cwdCheck.ok) {
+        releaseBeforeSpawn();
+        return {
+          status: 'blocked',
+          executionRunId: runId,
+          error: cwdCheck.reason,
+        };
+      }
+
+      if (context.accountId !== null) {
+        try {
+          account = await this.deps.accountManager.getOrThrow(context.accountId);
+        } catch (error) {
+          releaseBeforeSpawn();
+          return {
+            status: 'blocked',
+            executionRunId: runId,
+            error:
+              error instanceof Error ? error.message : `Account not found: ${context.accountId}`,
+          };
+        }
+        if (account.providerId !== context.providerId) {
+          releaseBeforeSpawn();
+          return {
+            status: 'blocked',
+            executionRunId: runId,
+            error: `Requested account "${account.id}" belongs to provider "${account.providerId}", not "${context.providerId}".`,
+          };
+        }
+      }
+
+      const accountSelection = this.deps.accountManager.evaluateHeadlessAccountSelection(account);
+      if (!accountSelection.supported) {
+        releaseBeforeSpawn();
+        return {
+          status: 'blocked',
+          executionRunId: runId,
+          error: accountSelection.reason,
+        };
+      }
+
+      const dirPrep = await this.ensureProfileDirectories(accountSelection.envOverrides);
+      if (!dirPrep.ok) {
+        releaseBeforeSpawn();
+        return {
+          status: 'failed',
+          executionRunId: runId,
+          error: dirPrep.reason,
+        };
+      }
+
+      const adapter = this.deps.providerRegistry.get(context.providerId);
+      if (!adapter || !adapter.buildHeadlessSpec) {
+        releaseBeforeSpawn();
+        return {
+          status: 'blocked',
+          executionRunId: runId,
+          error: `Provider "${context.providerId}" does not support headless execution.`,
+        };
+      }
+
+      const prefs = this.deps.preferencesService
+        ? await this.deps.preferencesService.get().catch(() => null)
+        : null;
+      const customExecutablePath =
+        context.providerId === 'antigravity' ? prefs?.antigravityCliPath : undefined;
+
+      const hasGitDir = await fs
+        .stat(path.join(cwdCheck.realCwd, '.git'))
+        .then(() => true)
+        .catch(() => false);
+
+      try {
+        spec = await adapter.buildHeadlessSpec({
+          workingDirectory: cwdCheck.realCwd,
+          prompt: this.buildTaskPrompt(context, effectiveWriteApproved),
+          writeAccessRequired: context.task.writeAccessRequired,
+          writeAccessApproved: effectiveWriteApproved,
+          allowOpenCodeAutoApprove: context.workflow.executionSettings.allowOpenCodeAutoApprove,
+          timeoutMs: context.workflow.executionSettings.defaultTimeoutMs,
+          resumeNativeConversationId: context.task.nativeSessionId ?? undefined,
+          title: `${context.workflow.title}: ${context.task.title}`,
+          skipGitRepoCheck: !hasGitDir,
+          account,
+          accountEnvOverrides: accountSelection.envOverrides,
+          customExecutablePath,
+        });
+      } catch (error) {
+        releaseBeforeSpawn();
+        if (error instanceof UnsupportedHeadlessExecutionError) {
+          return { status: 'blocked', executionRunId: runId, error: error.message };
+        }
+        return {
+          status: 'failed',
+          executionRunId: runId,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+
+      if (this.platform === 'win32' && /\.(cmd|bat)$/i.test(spec.executable)) {
+        releaseBeforeSpawn();
+        return {
+          status: 'blocked',
+          executionRunId: runId,
+          error:
+            'Cannot safely execute Windows batch shim (.cmd/.bat) without shell interpolation; configure the direct executable path.',
+        };
+      }
+
+      if (context.signal.aborted || run.abortController.signal.aborted) {
+        releaseBeforeSpawn();
+        return {
+          status: 'cancelled',
+          executionRunId: runId,
+          error: this.resolveAbortReason(context.signal, run.abortController.signal),
+        };
+      }
+    } catch (error) {
+      releaseBeforeSpawn();
+      throw error;
+    }
+
+    context.signal.removeEventListener('abort', onSetupAbort);
 
     const parser = createHeadlessParser(context.providerId, {
       runId,
@@ -530,8 +660,6 @@ export class ExecutionManager implements TaskDispatcher {
       getCandidateDirectories(this.platform),
     );
 
-    this.activeRuns.set(key, run);
-
     let child: HeadlessChildProcess;
     try {
       child = this.spawnProcess(spec.executable, spec.args, {
@@ -543,6 +671,7 @@ export class ExecutionManager implements TaskDispatcher {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
+      run.closed = true;
       this.activeRuns.delete(key);
       run.resolveExited();
       const message = scrubSensitiveStrings(
@@ -561,11 +690,30 @@ export class ExecutionManager implements TaskDispatcher {
         error: `Failed to spawn ${context.providerId}: ${message}`,
         rawOutputExcerpt: '',
       });
-      return { status: 'failed', report, error: report.summary };
+      return {
+        status: 'failed',
+        report,
+        executionRunId: runId,
+        nativeSessionId: null,
+        error: report.summary,
+      };
     }
 
     run.child = child;
     run.summary.pid = typeof child.pid === 'number' ? child.pid : null;
+
+    const pendingPersistenceOps: Array<Promise<void>> = [];
+    const trackPersistence = (op: Promise<unknown>): void => {
+      pendingPersistenceOps.push(op.then(() => undefined, () => undefined));
+    };
+
+    if (this.deps.workflowManager) {
+      trackPersistence(
+        this.deps.workflowManager.updateTaskExecutionMetadata(context.workflow.id, context.task.id, {
+          executionRunId: runId,
+        }),
+      );
+    }
 
     if (child.stdin) {
       child.stdin.on('error', () => {
@@ -593,20 +741,32 @@ export class ExecutionManager implements TaskDispatcher {
         return;
       }
       taskLogsEmitted += 1;
-      void this.deps.workflowManager
-        .appendTaskLog(context.workflow.id, context.task.id, {
+      trackPersistence(
+        this.deps.workflowManager.appendTaskLog(context.workflow.id, context.task.id, {
           timestamp: new Date().toISOString(),
           level,
           source: 'agent',
           message: scrubSensitiveStrings(message).slice(0, 8000),
-        })
-        .catch(() => {});
+        }),
+      );
     };
 
     const handleParsedEvents = (events: NormalizedExecutionEvent[]): void => {
       for (const evt of events) {
         if (evt.type === 'session_started' && evt.nativeSessionId) {
           run.summary.nativeSessionId = evt.nativeSessionId;
+          if (this.deps.workflowManager) {
+            trackPersistence(
+              this.deps.workflowManager.updateTaskExecutionMetadata(
+                context.workflow.id,
+                context.task.id,
+                {
+                  executionRunId: runId,
+                  nativeSessionId: evt.nativeSessionId,
+                },
+              ),
+            );
+          }
         }
         if (evt.type === 'warning') {
           appendTaskLog('warn', evt.message);
@@ -633,12 +793,8 @@ export class ExecutionManager implements TaskDispatcher {
       run.abortController.abort(context.signal.reason ?? 'Aborted');
       void this.terminateActiveRun(run, this.gracePeriodMs);
     };
-    const onInternalAbort = (): void => {
-      void this.terminateActiveRun(run, this.gracePeriodMs);
-    };
 
     context.signal.addEventListener('abort', onExternalAbort, { once: true });
-    run.abortController.signal.addEventListener('abort', onInternalAbort, { once: true });
 
     if (context.signal.aborted) {
       onExternalAbort();
@@ -647,15 +803,20 @@ export class ExecutionManager implements TaskDispatcher {
     const result = await new Promise<TaskDispatchOutcome>((resolve) => {
       let settled = false;
       let spawnErrorMessage: string | null = null;
+      let postExitDrainTimer: ReturnType<typeof setTimeout> | null = null;
 
       const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
         if (settled) return;
         settled = true;
 
+        if (postExitDrainTimer) {
+          clearTimeout(postExitDrainTimer);
+          postExitDrainTimer = null;
+        }
         context.signal.removeEventListener('abort', onExternalAbort);
-        run.abortController.signal.removeEventListener('abort', onInternalAbort);
         stdoutSplitter.flush();
         stderrSplitter.flush();
+        run.closed = true;
         this.activeRuns.delete(key);
         run.resolveExited();
 
@@ -669,22 +830,25 @@ export class ExecutionManager implements TaskDispatcher {
 
         if (wasAborted) {
           status = 'cancelled';
-          errorMsg =
-            typeof context.signal.reason === 'string' && context.signal.reason
-              ? context.signal.reason
-              : 'Headless task execution cancelled.';
+          errorMsg = this.resolveAbortReason(context.signal, run.abortController.signal);
         } else if (spawnErrorMessage) {
           status = 'failed';
           errorMsg = spawnErrorMessage;
-        } else if (exitCode === 0 && !finalState.fatalError) {
+        } else if (
+          exitCode === 0 &&
+          !finalState.fatalError &&
+          (finalState.hasTerminalProtocolEvent || finalState.finalText.length > 0)
+        ) {
           status = 'completed';
         } else {
           status = 'failed';
           errorMsg =
             finalState.fatalError ??
-            (signal
-              ? `Process terminated by signal ${signal}.`
-              : `Process exited with code ${exitCode ?? 'unknown'}.`);
+            (exitCode === 0
+              ? 'Provider exited with code 0 without a completion event or assistant output.'
+              : signal
+                ? `Process terminated by signal ${signal}.`
+                : `Process exited with code ${exitCode ?? 'unknown'}.`);
         }
 
         const report = this.buildHonestReport({
@@ -699,6 +863,8 @@ export class ExecutionManager implements TaskDispatcher {
           warnings: finalState.warnings,
           error: errorMsg,
           rawOutputExcerpt: rawExcerpt,
+          permissionMode: finalState.permissionMode,
+          expandedCommands: finalState.expandedCommands,
         });
 
         this.emitEvent({
@@ -719,6 +885,8 @@ export class ExecutionManager implements TaskDispatcher {
         resolve({
           status,
           report,
+          executionRunId: runId,
+          nativeSessionId: finalState.nativeSessionId ?? run.summary.nativeSessionId,
           ...(errorMsg ? { error: errorMsg } : {}),
         });
       };
@@ -728,11 +896,25 @@ export class ExecutionManager implements TaskDispatcher {
         finish(null, null);
       });
 
+      child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        if (settled || postExitDrainTimer) {
+          return;
+        }
+        const drainMs = Math.min(this.gracePeriodMs, 250);
+        postExitDrainTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code, signal);
+        }, drainMs);
+        postExitDrainTimer.unref?.();
+      });
+
       child.once('close', (code: number | null, signal: NodeJS.Signals | null) => {
         finish(code, signal);
       });
     });
 
+    await Promise.allSettled(pendingPersistenceOps);
     return result;
   }
 }

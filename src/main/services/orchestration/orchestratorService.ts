@@ -27,6 +27,7 @@ export interface TaskDispatchContext {
   providerId: ProviderId;
   accountId: string | null;
   projectRootPath: string;
+  workingDirectory?: string;
   writeAccessApproved: boolean;
   signal: AbortSignal;
 }
@@ -35,6 +36,8 @@ export interface TaskDispatchOutcome {
   status: 'completed' | 'failed' | 'blocked' | 'cancelled';
   report?: AgentReport | null;
   error?: string | null;
+  executionRunId?: string | null;
+  nativeSessionId?: string | null;
 }
 
 export interface TaskDispatcher {

@@ -910,6 +910,33 @@ export class WorkflowManager {
     return workflow;
   }
 
+  async updateTaskExecutionMetadata(
+    workflowId: string,
+    taskId: string,
+    metadata: {
+      executionRunId?: string | null;
+      nativeSessionId?: string | null;
+      associatedTerminalId?: string | null;
+    },
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      if (metadata.executionRunId !== undefined) {
+        task.executionRunId = metadata.executionRunId;
+      }
+      if (metadata.nativeSessionId !== undefined) {
+        task.nativeSessionId = metadata.nativeSessionId;
+      }
+      if (metadata.associatedTerminalId !== undefined) {
+        task.associatedTerminalId = metadata.associatedTerminalId;
+      }
+    });
+    return workflow;
+  }
+
   async recordTaskReport(
     workflowId: string,
     taskId: string,
