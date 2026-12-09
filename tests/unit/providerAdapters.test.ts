@@ -138,30 +138,184 @@ describe('Phase 3B Provider Adapters & Registry', () => {
     expect(spec.args).toEqual(['--session', 'ses_abc123']);
     expect(spec.envOverrides).toEqual({ XDG_DATA_HOME: '/tmp/oc-a/data' });
 
-    // OpenCode auth list reporting "No authenticated integrations" -> unauthenticated
+    // OpenCode auth list reporting "No authenticated integrations" -> NOT unauthenticated
     vi.spyOn(executableResolver, 'runCliProbe').mockImplementation(async (_exe, args) => {
       if (args[0] === '--version') {
         return { ok: true, exitCode: 0, stdout: 'v2.4.5', stderr: '' };
       }
+      if (args[0] === 'models') {
+        return {
+          ok: true,
+          exitCode: 0,
+          stdout: 'opencode/big-pickle\nopencode/gpt-5-nano\n',
+          stderr: '',
+        };
+      }
       return { ok: true, exitCode: 0, stdout: 'No authenticated integrations\n', stderr: '' };
     });
-    const ocAuth = await adapter.checkAccountStatus(
-      {
-        id: 'oc-acct',
-        providerId: 'opencode',
-        label: 'Default',
-        identifierHint: null,
-        authMode: 'cli-managed',
-        profilePath: null,
-        envVarKeyRef: null,
-        availability: 'unknown',
-        availabilityDetail: null,
-        lastCheckedAt: null,
-        createdAt: new Date().toISOString(),
-      },
-      {},
+    const ocAccount: AccountProfile = {
+      id: 'oc-acct',
+      providerId: 'opencode',
+      label: 'Default',
+      identifierHint: null,
+      authMode: 'cli-managed',
+      profilePath: null,
+      envVarKeyRef: null,
+      availability: 'unknown',
+      availabilityDetail: null,
+      lastCheckedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    const ocAuth = await adapter.checkAccountStatus(ocAccount, {});
+    expect(ocAuth.availability).toBe('unknown');
+    expect(ocAuth.authMethod).toBeNull();
+    expect(ocAuth.readiness).toMatchObject({
+      authRequirement: 'optional',
+      launchEligible: true,
+      thirdPartyIntegrations: 'none',
+      builtInOrLocalModelsAvailable: true,
+      discoverableModelCount: 2,
+    });
+    expect(ocAuth.detail).toContain('Built-in/local models discovered (2 listed; model execution unverified)');
+  });
+
+  it('distinguishes OpenCode readiness states, env-var config, probe failures, and reuses resolvedProviderInfo without redundant --version probes', async () => {
+    const adapter = new OpenCodeAdapter();
+    const ocAccount: AccountProfile = {
+      id: 'oc-acct',
+      providerId: 'opencode',
+      label: 'Default',
+      identifierHint: null,
+      authMode: 'cli-managed',
+      profilePath: null,
+      envVarKeyRef: 'CUSTOM_OPENCODE_KEY',
+      availability: 'unknown',
+      availabilityDetail: null,
+      lastCheckedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const resolveSpy = vi
+      .spyOn(executableResolver, 'resolveExecutable')
+      .mockResolvedValue('/opt/homebrew/bin/opencode');
+    const probeSpy = vi.spyOn(executableResolver, 'runCliProbe');
+
+    // 1. Empty integrations + env-var config detected (never leaks secret value) + no models
+    probeSpy.mockImplementation(async (_exe, args) => {
+      if (args[0] === 'auth' && args[1] === 'list') {
+        return { ok: true, exitCode: 0, stdout: 'No authenticated integrations\n', stderr: '' };
+      }
+      if (args[0] === 'models') {
+        return { ok: true, exitCode: 0, stdout: '', stderr: '' };
+      }
+      return { ok: true, exitCode: 0, stdout: 'v2.4.5', stderr: '' };
+    });
+
+    const detected = await adapter.detectCli();
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    const envRes = await adapter.checkAccountStatus(
+      ocAccount,
+      { CUSTOM_OPENCODE_KEY: 'super-secret-value-123' },
+      undefined,
+      { resolvedProviderInfo: detected },
     );
-    expect(ocAuth.availability).toBe('unauthenticated');
+    expect(envRes.availability).toBe('unknown');
+    expect(envRes.readiness).toMatchObject({
+      authRequirement: 'optional',
+      launchEligible: true,
+      thirdPartyIntegrations: 'none',
+      builtInOrLocalModelsAvailable: false,
+      discoverableModelCount: 0,
+      envVarConfigDetected: true,
+      detectedEnvVarNames: ['CUSTOM_OPENCODE_KEY'],
+    });
+    expect(envRes.detail).toContain('CUSTOM_OPENCODE_KEY');
+    expect(envRes.detail).not.toContain('super-secret-value-123');
+    // Reused resolvedProviderInfo: no extra resolveExecutable or --version calls
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(probeSpy.mock.calls.filter((c) => c[1][0] === '--version')).toHaveLength(1);
+
+    await adapter.buildLaunchSpec({
+      workingDirectory: '/repo',
+      account: ocAccount,
+      accountEnvOverrides: {},
+      resolvedProviderInfo: detected,
+    });
+    expect(resolveSpy).toHaveBeenCalledTimes(1);
+    expect(probeSpy.mock.calls.filter((c) => c[1][0] === '--version')).toHaveLength(1);
+
+    // 2. Configured external integrations -> available + cli_managed
+    probeSpy.mockImplementation(async (_exe, args) => {
+      if (args[0] === 'auth' && args[1] === 'list') {
+        return { ok: true, exitCode: 0, stdout: 'anthropic  oauth  active\n', stderr: '' };
+      }
+      return { ok: true, exitCode: 0, stdout: 'v2.4.5', stderr: '' };
+    });
+    const configuredRes = await adapter.checkAccountStatus(ocAccount, {}, undefined, {
+      resolvedProviderInfo: detected,
+    });
+    expect(configuredRes).toMatchObject({
+      availability: 'available',
+      authMethod: 'cli_managed',
+      diagnosticWarning: null,
+    });
+    expect(configuredRes.readiness?.thirdPartyIntegrations).toBe('configured');
+
+    // 3. Auth probe fails or times out -> diagnosticWarning + launchEligible: true
+    probeSpy.mockImplementation(async () => ({
+      ok: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Command timed out after 8000ms',
+    }));
+    const failedRes = await adapter.checkAccountStatus(ocAccount, {}, undefined, {
+      resolvedProviderInfo: detected,
+    });
+    expect(failedRes.availability).toBe('error');
+    expect(failedRes.diagnosticWarning).toContain('timed out');
+    expect(failedRes.readiness?.launchEligible).toBe(true);
+    expect(
+      adapter.evaluateLaunchEligibility({
+        installed: true,
+        authState: 'check_failed',
+        availability: failedRes,
+      }).eligible,
+    ).toBe(true);
+
+    // 4. Antigravity and Codex reuse resolvedProviderInfo without extra --version probes
+    const agy = new AntigravityAdapter();
+    const codex = new CodexAdapter();
+    probeSpy.mockImplementation(async (_exe, args) => {
+      if (args[0] === '--version') {
+        return { ok: true, exitCode: 0, stdout: '1.0.0', stderr: '' };
+      }
+      if (args[0] === 'login' && args[1] === 'status') {
+        return { ok: true, exitCode: 0, stdout: 'Logged in using ChatGPT', stderr: '' };
+      }
+      return { ok: true, exitCode: 0, stdout: '{}', stderr: '' };
+    });
+
+    const agyInfo = await agy.detectCli();
+    const codexInfo = await codex.detectCli();
+    const versionCallsBefore = probeSpy.mock.calls.filter((c) => c[1][0] === '--version').length;
+    await agy.checkAccountStatus(ocAccount, {}, undefined, { resolvedProviderInfo: agyInfo });
+    await agy.buildLaunchSpec({
+      workingDirectory: '/repo',
+      account: null,
+      accountEnvOverrides: {},
+      resolvedProviderInfo: agyInfo,
+    });
+    await codex.checkAccountStatus(ocAccount, {}, undefined, { resolvedProviderInfo: codexInfo });
+    await codex.buildLaunchSpec({
+      workingDirectory: '/repo',
+      account: null,
+      accountEnvOverrides: {},
+      resolvedProviderInfo: codexInfo,
+    });
+    const versionCallsAfter = probeSpy.mock.calls.filter((c) => c[1][0] === '--version').length;
+    expect(versionCallsAfter).toBe(versionCallsBefore);
   });
 
   it('detects Codex CLI cleanly, checks official auth status, builds resume/login specs, and handles missing CLI', async () => {

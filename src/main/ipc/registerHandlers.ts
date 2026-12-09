@@ -120,7 +120,12 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     return result;
   });
 
-  registerTerminalHandlers(deps.terminalManager);
+  registerTerminalHandlers(deps.terminalManager, {
+    onTerminalKilled: (terminalId) => {
+      deps.agentEnvironmentManager.handleTerminalExit(terminalId, 0);
+      deps.agentActivityService.handleTerminalExit(terminalId, 0);
+    },
+  });
   registerProjectHandlers({
     projectWorkspaceService: deps.projectWorkspaceService,
     projectFileService: deps.projectFileService,

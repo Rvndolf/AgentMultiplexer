@@ -4,13 +4,17 @@ import type {
   ProviderCapabilities,
   ProviderInfo,
 } from '@shared/types';
-import { resolveExecutable, runCliProbe } from '../../platform/executableResolver';
+import { resolveExecutable, runCliProbe, type CliProbeResult } from '../../platform/executableResolver';
 import {
+  evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
   type ProviderBuildLaunchInput,
+  type ProviderLaunchEligibilityDecision,
+  type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
 } from './providerAdapter';
 
@@ -26,7 +30,191 @@ const OPENCODE_CAPABILITIES: ProviderCapabilities = {
   supportsMcpConfig: true,
   supportsModelSelection: true,
   supportsAvailabilityReporting: true,
+  cliLaunchPolicy: {
+    authRequirement: 'optional',
+    allowLaunchOnProbeFailure: true,
+    allowLaunchOnUnknownAuth: true,
+  },
 };
+
+export const OPENCODE_PROVIDER_ENV_KEYS = [
+  'OPENCODE_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'OPENROUTER_API_KEY',
+  'GROQ_API_KEY',
+  'XAI_API_KEY',
+  'MISTRAL_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'TOGETHER_API_KEY',
+  'FIREWORKS_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'AWS_ACCESS_KEY_ID',
+  'OLLAMA_HOST',
+] as const;
+
+/**
+ * Checks only for the presence of non-empty provider configuration env vars.
+ * Never reads, logs, or returns secret values.
+ */
+export function detectOpenCodeProviderEnvVars(
+  env: NodeJS.ProcessEnv,
+  explicitEnvVarKeyRef?: string | null,
+): string[] {
+  const keys = new Set<string>(OPENCODE_PROVIDER_ENV_KEYS);
+  const trimmedRef = explicitEnvVarKeyRef?.trim();
+  if (trimmedRef) {
+    keys.add(trimmedRef);
+  }
+  const detected: string[] = [];
+  for (const key of keys) {
+    const val = env[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      detected.push(key);
+    }
+  }
+  return detected.sort();
+}
+
+const OPENCODE_MODELS_IGNORED_LINE =
+  /^(no models|0 models|error:|warning:|usage:|available models|models:|platformerror)/i;
+const OPENCODE_MODEL_ID_PATTERN = /^[a-z0-9._-]+(?:\/[a-z0-9._:@-]+)+$/i;
+
+export function parseOpenCodeModelsOutput(raw: string): string[] {
+  const lines = stripAnsi(raw)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const line of lines) {
+    if (OPENCODE_MODELS_IGNORED_LINE.test(line)) {
+      continue;
+    }
+    const token = line.split(/\s+/)[0] ?? '';
+    if (!OPENCODE_MODEL_ID_PATTERN.test(token)) {
+      continue;
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      models.push(token);
+    }
+  }
+  return models;
+}
+
+export function parseOpenCodeAuthListProbe(
+  authProbe: CliProbeResult,
+  options: {
+    modelsProbe?: CliProbeResult | null;
+    detectedEnvVarNames?: string[];
+  } = {},
+): ProviderAvailabilityResult {
+  const envVars = options.detectedEnvVarNames ?? [];
+  const text = stripAnsi(`${authProbe.stdout}\n${authProbe.stderr}`).trim();
+  const lower = text.toLowerCase();
+
+  if (!authProbe.ok) {
+    const failureMessage = text || `OpenCode auth check failed (exit ${authProbe.exitCode}).`;
+    return {
+      availability: 'error',
+      authMethod: null,
+      diagnosticWarning: failureMessage,
+      detail: failureMessage,
+      readiness: {
+        authRequirement: 'optional',
+        launchEligible: true,
+        launchEligibilityReason:
+          'OpenCode interactive CLI can launch safely despite auth probe failure.',
+        thirdPartyIntegrations: 'unknown',
+        builtInOrLocalModelsAvailable: null,
+        discoverableModelCount: null,
+        envVarConfigDetected: envVars.length > 0,
+        detectedEnvVarNames: envVars,
+      },
+    };
+  }
+
+  const hasEmptyIntegrations =
+    !text ||
+    lower.includes('no credentials') ||
+    lower.includes('no authenticated') ||
+    lower.includes('not logged in') ||
+    lower.includes('0 credentials') ||
+    lower.includes('0 integrations') ||
+    lower.includes('no integrations');
+
+  if (hasEmptyIntegrations) {
+    const modelsProbe = options.modelsProbe ?? null;
+    const models = modelsProbe?.ok ? parseOpenCodeModelsOutput(modelsProbe.stdout) : [];
+    const modelsProbeWarning =
+      modelsProbe && !modelsProbe.ok
+        ? stripAnsi(modelsProbe.stderr || modelsProbe.stdout).trim() ||
+          `OpenCode model discovery probe failed (exit ${modelsProbe.exitCode}).`
+        : null;
+
+    const detailParts = ['No third-party OpenCode integrations configured.'];
+    if (models.length > 0) {
+      detailParts.push(
+        `Built-in/local models discovered (${models.length} listed; model execution unverified).`,
+      );
+    } else if (modelsProbe && !modelsProbe.ok) {
+      detailParts.push('Model discovery probe failed; interactive CLI remains launchable.');
+    } else {
+      detailParts.push(
+        'No discoverable models listed; configure credentials via `opencode auth login`, environment variables, or inside OpenCode.',
+      );
+    }
+    if (envVars.length > 0) {
+      detailParts.push(
+        `Environment-variable provider config detected (${envVars.join(', ')}; unverified).`,
+      );
+    }
+
+    return {
+      availability: 'unknown',
+      authMethod: null,
+      diagnosticWarning: modelsProbeWarning,
+      detail: detailParts.join(' '),
+      readiness: {
+        authRequirement: 'optional',
+        launchEligible: true,
+        launchEligibilityReason:
+          'OpenCode does not require third-party integrations to launch its interactive CLI.',
+        thirdPartyIntegrations: 'none',
+        builtInOrLocalModelsAvailable: modelsProbe ? (modelsProbe.ok ? models.length > 0 : null) : null,
+        discoverableModelCount: modelsProbe?.ok ? models.length : null,
+        envVarConfigDetected: envVars.length > 0,
+        detectedEnvVarNames: envVars,
+      },
+    };
+  }
+
+  const detail =
+    envVars.length > 0
+      ? `OpenCode third-party integrations configured; environment-variable provider config also detected (${envVars.join(', ')}).`
+      : 'OpenCode third-party integrations configured.';
+
+  return {
+    availability: 'available',
+    authMethod: 'cli_managed',
+    diagnosticWarning: null,
+    detail,
+    readiness: {
+      authRequirement: 'optional',
+      launchEligible: true,
+      launchEligibilityReason: 'OpenCode third-party integrations configured.',
+      thirdPartyIntegrations: 'configured',
+      builtInOrLocalModelsAvailable: null,
+      discoverableModelCount: null,
+      envVarConfigDetected: envVars.length > 0,
+      detectedEnvVarNames: envVars,
+    },
+  };
+}
 
 export function parseOpenCodeSessionListJson(raw: string): DiscoveredNativeConversation[] {
   const trimmed = raw.trim();
@@ -123,69 +311,85 @@ export class OpenCodeAdapter implements ProviderAdapter {
     };
   }
 
+  private async resolveExecutableForOperation(
+    customPath?: string,
+    resolvedProviderInfo?: ProviderInfo,
+  ): Promise<{ executablePath: string | null; errorMessage: string | null }> {
+    if (resolvedProviderInfo) {
+      if (resolvedProviderInfo.installed && resolvedProviderInfo.executablePath) {
+        return { executablePath: resolvedProviderInfo.executablePath, errorMessage: null };
+      }
+      return {
+        executablePath: null,
+        errorMessage: resolvedProviderInfo.errorMessage ?? 'OpenCode CLI is not installed.',
+      };
+    }
+
+    const binaryName = customPath?.trim() || 'opencode';
+    const executablePath = await resolveExecutable(binaryName);
+    if (!executablePath) {
+      return {
+        executablePath: null,
+        errorMessage: `OpenCode CLI ("${binaryName}") was not found in PATH or standard install locations.`,
+      };
+    }
+    return { executablePath, errorMessage: null };
+  }
+
+  evaluateLaunchEligibility(
+    input: ProviderLaunchEligibilityInput,
+  ): ProviderLaunchEligibilityDecision {
+    return evaluateProviderLaunchEligibility(this.getCapabilities(), input);
+  }
+
   async checkAccountStatus(
-    _account: AccountProfile,
+    account: AccountProfile,
     envOverrides: Record<string, string>,
     customPath?: string,
+    options?: ProviderAccountStatusOptions,
   ): Promise<ProviderAvailabilityResult> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
+    const resolved = await this.resolveExecutableForOperation(
+      customPath,
+      options?.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
       return {
         availability: 'error',
         authMethod: null,
         diagnosticWarning: null,
-        detail: info.errorMessage ?? 'opencode CLI not installed.',
+        detail: resolved.errorMessage ?? 'opencode CLI not installed.',
+        readiness: {
+          authRequirement: 'optional',
+          launchEligible: false,
+          launchEligibilityReason: resolved.errorMessage ?? 'opencode CLI not installed.',
+          thirdPartyIntegrations: 'unknown',
+        },
       };
     }
 
-    const probe = await runCliProbe(
-      info.executablePath,
-      ['auth', 'list'],
-      { env: { ...process.env, ...envOverrides } as Record<string, string> },
+    const effectiveEnv = { ...process.env, ...envOverrides } as Record<string, string>;
+    const detectedEnvVarNames = detectOpenCodeProviderEnvVars(
+      effectiveEnv,
+      account.envVarKeyRef,
     );
 
-    const text = stripAnsi(`${probe.stdout}\n${probe.stderr}`).trim();
-    const lower = text.toLowerCase();
+    const authProbe = await runCliProbe(resolved.executablePath, ['auth', 'list'], {
+      env: effectiveEnv,
+    });
 
-    if (
-      lower.includes('no credentials') ||
-      lower.includes('no authenticated') ||
-      lower.includes('not logged in') ||
-      lower.includes('0 credentials') ||
-      lower.includes('0 integrations')
-    ) {
-      return {
-        availability: 'unauthenticated',
-        authMethod: null,
-        diagnosticWarning: null,
-        detail: 'No OpenCode credentials configured. Run `opencode auth login`.',
-      };
+    const initial = parseOpenCodeAuthListProbe(authProbe, { detectedEnvVarNames });
+    if (authProbe.ok && initial.readiness?.thirdPartyIntegrations === 'none') {
+      const modelsProbe = await runCliProbe(resolved.executablePath, ['models'], {
+        env: effectiveEnv,
+        timeoutMs: 5000,
+      });
+      return parseOpenCodeAuthListProbe(authProbe, {
+        modelsProbe,
+        detectedEnvVarNames,
+      });
     }
 
-    if (!probe.ok) {
-      return {
-        availability: 'error',
-        authMethod: null,
-        diagnosticWarning: null,
-        detail: text || `OpenCode auth check failed (exit ${probe.exitCode}).`,
-      };
-    }
-
-    if (!text) {
-      return {
-        availability: 'unauthenticated',
-        authMethod: null,
-        diagnosticWarning: null,
-        detail: 'No OpenCode credentials configured. Run `opencode auth login`.',
-      };
-    }
-
-    return {
-      availability: 'available',
-      authMethod: 'cli_managed',
-      diagnosticWarning: null,
-      detail: 'OpenCode credentials verified.',
-    };
+    return initial;
   }
 
   async buildLoginSpec(
@@ -194,13 +398,13 @@ export class OpenCodeAdapter implements ProviderAdapter {
     envOverrides: Record<string, string>,
     customPath?: string,
   ): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'OpenCode CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(customPath);
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'OpenCode CLI is not installed.');
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args: ['auth', 'login'],
       envOverrides,
       cwd: workingDirectory,
@@ -208,9 +412,12 @@ export class OpenCodeAdapter implements ProviderAdapter {
   }
 
   async buildLaunchSpec(input: ProviderBuildLaunchInput): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(input.customExecutablePath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'OpenCode CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'OpenCode CLI is not installed.');
     }
 
     const args: string[] = [];
@@ -222,7 +429,7 @@ export class OpenCodeAdapter implements ProviderAdapter {
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,
@@ -235,13 +442,13 @@ export class OpenCodeAdapter implements ProviderAdapter {
     envOverrides: Record<string, string>;
     customPath?: string;
   }): Promise<DiscoveredNativeConversation[]> {
-    const info = await this.detectCli(scope.customPath);
-    if (!info.installed || !info.executablePath) {
+    const resolved = await this.resolveExecutableForOperation(scope.customPath);
+    if (!resolved.executablePath) {
       return [];
     }
 
     const probe = await runCliProbe(
-      info.executablePath,
+      resolved.executablePath,
       ['session', 'list', '--format', 'json'],
       {
         cwd: scope.workingDirectory,

@@ -5,11 +5,15 @@ import type {
 } from '@shared/types';
 import { resolveExecutable, runCliProbe, type CliProbeResult } from '../../platform/executableResolver';
 import {
+  evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
   type ProviderBuildLaunchInput,
+  type ProviderLaunchEligibilityDecision,
+  type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
 } from './providerAdapter';
 
@@ -38,6 +42,11 @@ const CODEX_CAPABILITIES: ProviderCapabilities = {
   supportsMcpConfig: true,
   supportsModelSelection: true,
   supportsAvailabilityReporting: true,
+  cliLaunchPolicy: {
+    authRequirement: 'required',
+    allowLaunchOnProbeFailure: false,
+    allowLaunchOnUnknownAuth: true,
+  },
 };
 
 const CODEX_BACKGROUND_SERVER_WARNING_PATTERN =
@@ -152,23 +161,58 @@ export class CodexAdapter implements ProviderAdapter {
     };
   }
 
+  private async resolveExecutableForOperation(
+    customPath?: string,
+    resolvedProviderInfo?: ProviderInfo,
+  ): Promise<{ executablePath: string | null; errorMessage: string | null }> {
+    if (resolvedProviderInfo) {
+      if (resolvedProviderInfo.installed && resolvedProviderInfo.executablePath) {
+        return { executablePath: resolvedProviderInfo.executablePath, errorMessage: null };
+      }
+      return {
+        executablePath: null,
+        errorMessage: resolvedProviderInfo.errorMessage ?? 'Codex CLI is not installed.',
+      };
+    }
+
+    const binaryName = customPath?.trim() || 'codex';
+    const executablePath = await resolveExecutable(binaryName);
+    if (!executablePath) {
+      return {
+        executablePath: null,
+        errorMessage: `Codex CLI ("${binaryName}") was not found in PATH or standard install locations.`,
+      };
+    }
+    return { executablePath, errorMessage: null };
+  }
+
+  evaluateLaunchEligibility(
+    input: ProviderLaunchEligibilityInput,
+  ): ProviderLaunchEligibilityDecision {
+    return evaluateProviderLaunchEligibility(this.getCapabilities(), input);
+  }
+
   async checkAccountStatus(
     _account: AccountProfile,
     envOverrides: Record<string, string>,
     customPath?: string,
+    options?: ProviderAccountStatusOptions,
   ): Promise<ProviderAvailabilityResult> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
+    const resolved = await this.resolveExecutableForOperation(
+      customPath,
+      options?.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
       return {
         availability: 'error',
         authMethod: null,
         diagnosticWarning: null,
-        detail: info.errorMessage ?? 'Codex CLI is not installed.',
+        detail: resolved.errorMessage ?? 'Codex CLI is not installed.',
       };
     }
 
     const probe = await runCliProbe(
-      info.executablePath,
+      resolved.executablePath,
       ['login', 'status'],
       { env: { ...process.env, ...envOverrides } as Record<string, string> },
     );
@@ -182,13 +226,13 @@ export class CodexAdapter implements ProviderAdapter {
     envOverrides: Record<string, string>,
     customPath?: string,
   ): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'Codex CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(customPath);
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Codex CLI is not installed.');
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args: ['login'],
       envOverrides,
       cwd: workingDirectory,
@@ -196,9 +240,12 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   async buildLaunchSpec(input: ProviderBuildLaunchInput): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(input.customExecutablePath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'Codex CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Codex CLI is not installed.');
     }
 
     const args: string[] = [];
@@ -210,7 +257,7 @@ export class CodexAdapter implements ProviderAdapter {
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,

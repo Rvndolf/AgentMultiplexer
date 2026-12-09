@@ -21,6 +21,14 @@ export type AgentExecutionState =
   | 'failed'
   | 'stopped';
 
+export type ProviderAuthRequirement = 'required' | 'optional' | 'none';
+
+export interface ProviderCliLaunchPolicy {
+  authRequirement: ProviderAuthRequirement;
+  allowLaunchOnProbeFailure: boolean;
+  allowLaunchOnUnknownAuth: boolean;
+}
+
 export interface ProviderCapabilities {
   supportsInteractivePty: boolean;
   supportsHeadlessJson: boolean;
@@ -37,6 +45,7 @@ export interface ProviderCapabilities {
   supportsMcpConfig: boolean;
   supportsModelSelection: boolean;
   supportsAvailabilityReporting: boolean;
+  cliLaunchPolicy?: ProviderCliLaunchPolicy;
 }
 
 export interface ProviderInfo {

@@ -6,11 +6,15 @@ import type {
 } from '@shared/types';
 import { resolveExecutable, runCliProbe } from '../../platform/executableResolver';
 import {
+  evaluateProviderLaunchEligibility,
   extractVersionString,
   stripAnsi,
+  type ProviderAccountStatusOptions,
   type ProviderAdapter,
   type ProviderAvailabilityResult,
   type ProviderBuildLaunchInput,
+  type ProviderLaunchEligibilityDecision,
+  type ProviderLaunchEligibilityInput,
   type ProviderLaunchSpec,
 } from './providerAdapter';
 
@@ -26,6 +30,11 @@ const ANTIGRAVITY_CAPABILITIES: ProviderCapabilities = {
   supportsMcpConfig: true,
   supportsModelSelection: true,
   supportsAvailabilityReporting: true,
+  cliLaunchPolicy: {
+    authRequirement: 'required',
+    allowLaunchOnProbeFailure: false,
+    allowLaunchOnUnknownAuth: true,
+  },
 };
 
 export function parseAgyConversationsOutput(raw: string): DiscoveredNativeConversation[] {
@@ -104,23 +113,58 @@ export class AntigravityAdapter implements ProviderAdapter {
     };
   }
 
+  private async resolveExecutableForOperation(
+    customPath?: string,
+    resolvedProviderInfo?: ProviderInfo,
+  ): Promise<{ executablePath: string | null; errorMessage: string | null }> {
+    if (resolvedProviderInfo) {
+      if (resolvedProviderInfo.installed && resolvedProviderInfo.executablePath) {
+        return { executablePath: resolvedProviderInfo.executablePath, errorMessage: null };
+      }
+      return {
+        executablePath: null,
+        errorMessage: resolvedProviderInfo.errorMessage ?? 'Antigravity CLI is not installed.',
+      };
+    }
+
+    const binaryName = customPath?.trim() || 'agy';
+    const executablePath = await resolveExecutable(binaryName);
+    if (!executablePath) {
+      return {
+        executablePath: null,
+        errorMessage: `Antigravity CLI ("${binaryName}") was not found in PATH or standard install locations.`,
+      };
+    }
+    return { executablePath, errorMessage: null };
+  }
+
+  evaluateLaunchEligibility(
+    input: ProviderLaunchEligibilityInput,
+  ): ProviderLaunchEligibilityDecision {
+    return evaluateProviderLaunchEligibility(this.getCapabilities(), input);
+  }
+
   async checkAccountStatus(
     _account: AccountProfile,
     envOverrides: Record<string, string>,
     customPath?: string,
+    options?: ProviderAccountStatusOptions,
   ): Promise<ProviderAvailabilityResult> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
+    const resolved = await this.resolveExecutableForOperation(
+      customPath,
+      options?.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
       return {
         availability: 'error',
         authMethod: null,
         diagnosticWarning: null,
-        detail: info.errorMessage ?? 'agy CLI not installed.',
+        detail: resolved.errorMessage ?? 'agy CLI not installed.',
       };
     }
 
     const probe = await runCliProbe(
-      info.executablePath,
+      resolved.executablePath,
       ['usage', '--output-format', 'json'],
       { env: { ...process.env, ...envOverrides } as Record<string, string> },
     );
@@ -165,9 +209,9 @@ export class AntigravityAdapter implements ProviderAdapter {
     envOverrides: Record<string, string>,
     customPath?: string,
   ): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(customPath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'Antigravity CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(customPath);
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Antigravity CLI is not installed.');
     }
 
     // Supported interactive login: `agy acp --login` (or `agy` interactive auth).
@@ -178,7 +222,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args,
       envOverrides,
       cwd: workingDirectory,
@@ -186,9 +230,12 @@ export class AntigravityAdapter implements ProviderAdapter {
   }
 
   async buildLaunchSpec(input: ProviderBuildLaunchInput): Promise<ProviderLaunchSpec> {
-    const info = await this.detectCli(input.customExecutablePath);
-    if (!info.installed || !info.executablePath) {
-      throw new Error(info.errorMessage ?? 'Antigravity CLI is not installed.');
+    const resolved = await this.resolveExecutableForOperation(
+      input.customExecutablePath,
+      input.resolvedProviderInfo,
+    );
+    if (!resolved.executablePath) {
+      throw new Error(resolved.errorMessage ?? 'Antigravity CLI is not installed.');
     }
 
     const args: string[] = [];
@@ -200,7 +247,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     return {
-      executable: info.executablePath,
+      executable: resolved.executablePath,
       args,
       envOverrides: input.accountEnvOverrides,
       cwd: input.workingDirectory,
@@ -213,13 +260,13 @@ export class AntigravityAdapter implements ProviderAdapter {
     envOverrides: Record<string, string>;
     customPath?: string;
   }): Promise<DiscoveredNativeConversation[]> {
-    const info = await this.detectCli(scope.customPath);
-    if (!info.installed || !info.executablePath) {
+    const resolved = await this.resolveExecutableForOperation(scope.customPath);
+    if (!resolved.executablePath) {
       return [];
     }
 
     const probe = await runCliProbe(
-      info.executablePath,
+      resolved.executablePath,
       ['conversations', 'list', '--limit', '30'],
       {
         cwd: scope.workingDirectory,

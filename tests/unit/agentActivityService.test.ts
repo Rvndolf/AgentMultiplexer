@@ -72,4 +72,43 @@ describe('Phase 3C.1 AgentActivityService', () => {
     expect(service.list('p1')).toHaveLength(0);
     service.dispose();
   });
+
+  it('keeps running OpenCode CLI with unverified/no-integration auth or diagnostic probe failure in idle-at-prompt waiting state', () => {
+    const service = new AgentActivityService(undefined, 0);
+
+    service.syncFromEnvironmentSlot({
+      id: 'p1::opencode',
+      projectId: 'p1',
+      providerId: 'opencode',
+      displayName: 'OpenCode',
+      defaultRoleLabel: 'Review & Docs',
+      workingDirectory: '/repo',
+      terminalId: 'term-oc',
+      version: '2.4.5',
+      executablePath: '/opt/homebrew/bin/opencode',
+      installState: 'installed',
+      authState: 'unknown',
+      authMethod: null,
+      authCheckedAt: '2026-12-09T00:00:00.000Z',
+      terminalState: 'cli_running',
+      executionState: 'idle',
+      modelVerificationState: 'unverified',
+      readiness: {
+        authRequirement: 'optional',
+        launchEligible: true,
+        thirdPartyIntegrations: 'none',
+        builtInOrLocalModelsAvailable: true,
+      },
+      diagnosticWarning: null,
+      detail: 'No third-party OpenCode integrations configured.',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    });
+
+    expect(service.list('p1')[0]).toMatchObject({
+      status: 'waiting',
+      taskSummary: 'CLI idle at prompt (Review & Docs)',
+      detail: 'No external integrations · Model unverified',
+    });
+    service.dispose();
+  });
 });

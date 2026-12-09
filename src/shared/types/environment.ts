@@ -1,4 +1,4 @@
-import type { ProviderId } from './agent';
+import type { ProviderAuthRequirement, ProviderId } from './agent';
 
 export type EnvironmentInstallState =
   | 'checking'
@@ -42,6 +42,23 @@ export type AgentEnvironmentStatus =
   | 'error'
   | 'stopped';
 
+export type ProviderIntegrationState =
+  | 'not_applicable'
+  | 'none'
+  | 'configured'
+  | 'unknown';
+
+export interface ProviderReadinessDetails {
+  authRequirement: ProviderAuthRequirement;
+  launchEligible: boolean;
+  launchEligibilityReason?: string | null;
+  thirdPartyIntegrations?: ProviderIntegrationState;
+  builtInOrLocalModelsAvailable?: boolean | null;
+  discoverableModelCount?: number | null;
+  envVarConfigDetected?: boolean;
+  detectedEnvVarNames?: string[];
+}
+
 export interface AgentEnvironmentSlot {
   id: string;
   projectId: string;
@@ -59,6 +76,7 @@ export interface AgentEnvironmentSlot {
   terminalState: EnvironmentTerminalState;
   executionState: EnvironmentExecutionState;
   modelVerificationState: ModelVerificationState;
+  readiness?: ProviderReadinessDetails;
   diagnosticWarning: string | null;
   detail: string | null;
   updatedAt: string;
@@ -78,9 +96,6 @@ export function getEnvironmentSummaryStatus(slot: AgentEnvironmentSlot): AgentEn
   if (slot.installState === 'probe_error') {
     return 'error';
   }
-  if (slot.authState === 'unauthenticated') {
-    return 'unauthenticated';
-  }
   if (slot.terminalState === 'error') {
     return 'error';
   }
@@ -92,6 +107,12 @@ export function getEnvironmentSummaryStatus(slot: AgentEnvironmentSlot): AgentEn
   }
   if (slot.terminalState === 'starting') {
     return 'initializing';
+  }
+  if (slot.terminalState === 'cli_running' || slot.terminalState === 'shell_running') {
+    return 'ready';
+  }
+  if (slot.authState === 'unauthenticated') {
+    return 'unauthenticated';
   }
   if (slot.authState === 'check_failed') {
     return 'error';

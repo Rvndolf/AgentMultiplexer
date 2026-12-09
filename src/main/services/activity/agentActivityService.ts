@@ -37,20 +37,6 @@ function mapSlotStatusToActivity(
       detail: slot.detail,
     };
   }
-  if (slot.authState === 'unauthenticated') {
-    return {
-      status: 'waiting',
-      summary: `${slot.displayName} authentication required`,
-      detail: slot.detail,
-    };
-  }
-  if (slot.authState === 'check_failed') {
-    return {
-      status: 'error',
-      summary: `${slot.displayName} auth check failed`,
-      detail: slot.detail,
-    };
-  }
   if (slot.terminalState === 'error') {
     return {
       status: 'error',
@@ -80,13 +66,31 @@ function mapSlotStatusToActivity(
           : slot.authMethod === 'api_key'
             ? 'Authenticated (API key)'
             : 'Authenticated'
-        : slot.authState === 'check_unavailable'
-          ? 'Auth check unavailable'
-          : 'Auth unverified';
+        : slot.authState === 'check_failed'
+          ? 'Auth check failed'
+          : slot.authState === 'check_unavailable'
+            ? 'Auth check unavailable'
+            : slot.readiness?.thirdPartyIntegrations === 'none'
+              ? 'No external integrations'
+              : 'Auth unverified';
     return {
       status: 'waiting',
       summary: `CLI idle at prompt (${slot.defaultRoleLabel})`,
       detail: `${authTag} · Model unverified`,
+    };
+  }
+  if (slot.authState === 'unauthenticated') {
+    return {
+      status: 'waiting',
+      summary: `${slot.displayName} authentication required`,
+      detail: slot.detail,
+    };
+  }
+  if (slot.authState === 'check_failed') {
+    return {
+      status: 'error',
+      summary: `${slot.displayName} auth check failed`,
+      detail: slot.detail,
     };
   }
   return {

@@ -6,13 +6,18 @@ import type {
   EnvironmentTerminalState,
   ProjectMetadata,
   ProviderId,
+  ProviderReadinessDetails,
   TerminalSession,
 } from '@shared/types';
 import { AppLogger } from '../logging/logger';
 import type { PreferencesService } from '../persistence/preferencesService';
 import type { TerminalManager } from '../terminal/terminalManager';
 import type { AccountManager } from './accountManager';
-import type { ProviderAvailabilityResult } from './providerAdapter';
+import {
+  evaluateProviderLaunchEligibility,
+  getProviderCliLaunchPolicy,
+  type ProviderAvailabilityResult,
+} from './providerAdapter';
 import type { ProviderRegistry } from './providerRegistry';
 
 function defaultRoleForProvider(providerId: ProviderId): string {
@@ -44,15 +49,6 @@ function mapAvailabilityToAuthState(
     default:
       return 'unknown';
   }
-}
-
-function shouldLaunchCliForAuthState(authState: EnvironmentAuthState): boolean {
-  return (
-    authState === 'authenticated' ||
-    authState === 'rate_limited' ||
-    authState === 'check_unavailable' ||
-    authState === 'unknown'
-  );
 }
 
 export interface EnsureEnvironmentsOptions {
@@ -205,7 +201,8 @@ export class AgentEnvironmentManager {
         existing &&
         reusable &&
         existing.installState === 'installed' &&
-        existing.authState === 'authenticated'
+        existing.authState !== 'unauthenticated' &&
+        existing.authState !== 'check_failed'
       ) {
         const reused: AgentEnvironmentSlot =
           existing.terminalId === reusable.id
@@ -272,6 +269,9 @@ export class AgentEnvironmentManager {
         continue;
       }
 
+      const capabilities = adapter.getCapabilities();
+      const policy = getProviderCliLaunchPolicy(capabilities);
+
       if (!detected.installed) {
         const missingSlot: AgentEnvironmentSlot = {
           ...baseSlot,
@@ -282,6 +282,12 @@ export class AgentEnvironmentManager {
           authState: 'unknown',
           authMethod: null,
           terminalState: 'not_created',
+          readiness: {
+            authRequirement: policy.authRequirement,
+            launchEligible: false,
+            launchEligibilityReason:
+              detected.errorMessage ?? `${adapter.displayName} CLI is not installed.`,
+          },
           diagnosticWarning: null,
           detail: detected.errorMessage ?? `${adapter.displayName} CLI is not installed.`,
           updatedAt: new Date().toISOString(),
@@ -300,8 +306,9 @@ export class AgentEnvironmentManager {
       let authCheckedAt: string | null = null;
       let diagnosticWarning: string | null = null;
       let detail = `${adapter.displayName} CLI installed${detected.version ? ` (v${detected.version})` : ''}`;
+      let availabilityResult: ProviderAvailabilityResult | null = null;
 
-      if (adapter.getCapabilities().supportsAvailabilityReporting) {
+      if (capabilities.supportsAvailabilityReporting) {
         const probeAccount: AccountProfile = activeAccount ?? {
           id: 'default',
           providerId: adapter.providerId,
@@ -317,26 +324,65 @@ export class AgentEnvironmentManager {
         };
 
         try {
-          const availability = await adapter.checkAccountStatus(
+          availabilityResult = await adapter.checkAccountStatus(
             probeAccount,
             envOverrides,
             customPath,
+            { resolvedProviderInfo: detected },
           );
           authCheckedAt = new Date().toISOString();
-          authState = mapAvailabilityToAuthState(availability.availability);
-          authMethod = availability.authMethod ?? null;
-          diagnosticWarning = availability.diagnosticWarning ?? null;
-          detail = availability.detail ?? detail;
+          authState = mapAvailabilityToAuthState(availabilityResult.availability);
+          authMethod = availabilityResult.authMethod ?? null;
+          diagnosticWarning = availabilityResult.diagnosticWarning ?? null;
+          detail = availabilityResult.detail ?? detail;
         } catch (error) {
           authCheckedAt = new Date().toISOString();
           authState = 'check_failed';
           detail = error instanceof Error ? error.message : 'Authentication status check failed.';
+          diagnosticWarning = detail;
           this.logger.warn('Auth probe threw during environment init', {
             providerId: adapter.providerId,
             error: detail,
           });
         }
       }
+
+      const launchDecision = adapter.evaluateLaunchEligibility
+        ? adapter.evaluateLaunchEligibility({
+            installed: true,
+            authState,
+            availability: availabilityResult,
+          })
+        : evaluateProviderLaunchEligibility(capabilities, {
+            installed: true,
+            authState,
+            availability: availabilityResult,
+          });
+
+      const readiness: ProviderReadinessDetails = {
+        authRequirement: availabilityResult?.readiness?.authRequirement ?? policy.authRequirement,
+        launchEligible: launchDecision.eligible,
+        launchEligibilityReason:
+          availabilityResult?.readiness?.launchEligibilityReason ?? launchDecision.reason,
+        ...(availabilityResult?.readiness?.thirdPartyIntegrations !== undefined
+          ? { thirdPartyIntegrations: availabilityResult.readiness.thirdPartyIntegrations }
+          : {}),
+        ...(availabilityResult?.readiness?.builtInOrLocalModelsAvailable !== undefined
+          ? {
+              builtInOrLocalModelsAvailable:
+                availabilityResult.readiness.builtInOrLocalModelsAvailable,
+            }
+          : {}),
+        ...(availabilityResult?.readiness?.discoverableModelCount !== undefined
+          ? { discoverableModelCount: availabilityResult.readiness.discoverableModelCount }
+          : {}),
+        ...(availabilityResult?.readiness?.envVarConfigDetected !== undefined
+          ? { envVarConfigDetected: availabilityResult.readiness.envVarConfigDetected }
+          : {}),
+        ...(availabilityResult?.readiness?.detectedEnvVarNames !== undefined
+          ? { detectedEnvVarNames: availabilityResult.readiness.detectedEnvVarNames }
+          : {}),
+      };
 
       let terminalId = reusable?.id ?? null;
       let terminalState: EnvironmentTerminalState = reusable
@@ -345,19 +391,23 @@ export class AgentEnvironmentManager {
           : 'cli_running'
         : 'not_created';
 
+      const terminalDisappeared = !reusable && Boolean(existing?.terminalId);
       const wasIntentionallyClosed =
         !reusable &&
-        existing &&
-        (existing.terminalState === 'exited' || existing.terminalState === 'error') &&
+        Boolean(existing) &&
+        (existing!.terminalState === 'exited' ||
+          existing!.terminalState === 'error' ||
+          terminalDisappeared) &&
         !options.respawnExited;
 
-      if (!terminalId && !wasIntentionallyClosed && shouldLaunchCliForAuthState(authState)) {
+      if (!terminalId && !wasIntentionallyClosed && launchDecision.eligible) {
         try {
           const spec = await adapter.buildLaunchSpec({
             workingDirectory: project.rootPath,
             account: activeAccount,
             accountEnvOverrides: envOverrides,
             customExecutablePath: customPath,
+            resolvedProviderInfo: detected,
           });
           const session = await this.deps.terminalManager.create({
             title: `${adapter.displayName} · ${project.name}`,
@@ -381,7 +431,7 @@ export class AgentEnvironmentManager {
               : `Failed to launch ${adapter.displayName} CLI.`;
         }
       } else if (!terminalId && wasIntentionallyClosed) {
-        terminalState = existing.terminalState;
+        terminalState = existing!.terminalState === 'error' ? 'error' : 'exited';
       }
 
       const finalSlot: AgentEnvironmentSlot = {
@@ -396,6 +446,7 @@ export class AgentEnvironmentManager {
         terminalState,
         executionState: 'idle',
         modelVerificationState: 'unverified',
+        readiness,
         diagnosticWarning,
         detail,
         updatedAt: new Date().toISOString(),

@@ -71,6 +71,15 @@ function formatAuthSegment(slot: AgentEnvironmentSlot): string {
       return 'Auth check unavailable';
     case 'unknown':
     default:
+      if (slot.readiness?.thirdPartyIntegrations === 'none') {
+        if (slot.readiness.envVarConfigDetected) {
+          return 'No external integrations (env provider config detected; auth unverified)';
+        }
+        if (slot.readiness.builtInOrLocalModelsAvailable) {
+          return 'No external integrations (built-in/local models available; auth unverified)';
+        }
+        return 'No external integrations (auth unverified)';
+      }
       return 'Auth status unverified';
   }
 }
@@ -115,7 +124,10 @@ function formatSlotStatusLine(slot: AgentEnvironmentSlot): string {
     formatTerminalSegment(slot),
   ];
 
-  if (slot.authState === 'authenticated' && slot.modelVerificationState === 'unverified') {
+  if (
+    (slot.authState === 'authenticated' || slot.terminalState === 'cli_running') &&
+    slot.modelVerificationState === 'unverified'
+  ) {
     parts.push('Model unverified');
   } else if (slot.modelVerificationState === 'failed') {
     parts.push('Model check failed');
@@ -264,7 +276,11 @@ export class ChatSessionService {
     );
     const missingSlots = targetSlots.filter((s) => s.installState === 'missing');
     const unauthSlots = targetSlots.filter(
-      (s) => s.installState === 'installed' && s.authState === 'unauthenticated',
+      (s) =>
+        s.installState === 'installed' &&
+        s.authState === 'unauthenticated' &&
+        s.readiness?.authRequirement !== 'optional' &&
+        s.readiness?.authRequirement !== 'none',
     );
     const checkFailedSlots = targetSlots.filter(
       (s) => s.installState === 'installed' && s.authState === 'check_failed',

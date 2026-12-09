@@ -52,7 +52,14 @@ export const resizeTerminalSchema = z
   })
   .strict();
 
-export function registerTerminalHandlers(terminalManager: TerminalManager): void {
+export interface TerminalHandlerOptions {
+  onTerminalKilled?: (terminalId: string) => void;
+}
+
+export function registerTerminalHandlers(
+  terminalManager: TerminalManager,
+  options?: TerminalHandlerOptions,
+): void {
   ipcMain.handle(IPC_CHANNELS.TERMINAL_CREATE, async (_event, rawPayload: unknown) => {
     return runValidatedIpc(createTerminalSchema, rawPayload ?? {}, (request) =>
       terminalManager.create(request),
@@ -75,6 +82,7 @@ export function registerTerminalHandlers(terminalManager: TerminalManager): void
       { terminalId: rawTerminalId },
       ({ terminalId }) => {
         terminalManager.kill(terminalId);
+        options?.onTerminalKilled?.(terminalId);
       },
     );
   });

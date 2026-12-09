@@ -2,10 +2,19 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AccountProfile, ProviderCapabilities, ProviderInfo } from '@shared/types';
+import type {
+  AccountProfile,
+  ProviderCapabilities,
+  ProviderCliLaunchPolicy,
+  ProviderInfo,
+} from '@shared/types';
 import { AccountManager } from '@main/services/agent/accountManager';
 import { AgentEnvironmentManager } from '@main/services/agent/agentEnvironmentManager';
-import type { ProviderAdapter, ProviderAvailabilityResult } from '@main/services/agent/providerAdapter';
+import {
+  evaluateProviderLaunchEligibility,
+  type ProviderAdapter,
+  type ProviderAvailabilityResult,
+} from '@main/services/agent/providerAdapter';
 import { ProviderRegistry } from '@main/services/agent/providerRegistry';
 import { PreferencesService } from '@main/services/persistence/preferencesService';
 import { TerminalManager, type PtyProcessHandle } from '@main/services/terminal/terminalManager';
@@ -55,26 +64,32 @@ function makeFakeAdapter(
     diagnosticWarning: null,
     detail: 'OK',
   }),
+  cliLaunchPolicy?: ProviderCliLaunchPolicy,
 ): ProviderAdapter {
   const cliBinary =
     providerId === 'antigravity'
       ? '/opt/homebrew/bin/agy'
       : `/opt/homebrew/bin/${providerId}`;
+  const caps: ProviderCapabilities = {
+    ...baseCaps,
+    ...(cliLaunchPolicy ? { cliLaunchPolicy } : {}),
+  };
   return {
     providerId,
     displayName,
-    getCapabilities: () => ({ ...baseCaps }),
+    getCapabilities: () => ({ ...caps }),
     detectCli: async (): Promise<ProviderInfo> => ({
       providerId,
       displayName,
       installed,
       version: installed ? '1.0.0' : null,
       executablePath: installed ? cliBinary : null,
-      capabilities: { ...baseCaps },
+      capabilities: { ...caps },
       checkedAt: new Date().toISOString(),
       ...(installed ? {} : { errorMessage: `${displayName} CLI was not found.` }),
     }),
     checkAccountStatus: async () => getAvailability(),
+    evaluateLaunchEligibility: (input) => evaluateProviderLaunchEligibility(caps, input),
     buildLoginSpec: async (cwd, _acct, envOverrides) => ({
       executable: cliBinary,
       args: ['login'],
@@ -339,5 +354,227 @@ describe('Phase 3C.1 AgentEnvironmentManager', () => {
     );
     expect(afterExplicit[0]?.terminalState).toBe('cli_running');
     expect(ptys).toHaveLength(2);
+  });
+
+  it('launches OpenCode when installed with empty integrations, built-in/no models, or auth probe failure while preserving Antigravity & Codex auth safeguards', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmux-env-oc-'));
+    const proj = path.join(dir, 'repo');
+    await fs.mkdir(proj, { recursive: true });
+    tempDirs.push(dir);
+
+    const prefsService = PreferencesService.createFromDirectory(dir);
+    const accountManager = AccountManager.createFromDirectory(dir);
+    const ptys: StubPty[] = [];
+    const spawned: Array<{ file: string; args: string[] }> = [];
+    let envManager!: AgentEnvironmentManager;
+    const terminalManager = new TerminalManager(
+      prefsService,
+      {
+        onData: vi.fn(),
+        onExit: (e) => envManager.handleTerminalExit(e.terminalId, e.exitCode),
+        onStatus: vi.fn(),
+      },
+      (file, args) => {
+        spawned.push({ file, args });
+        const handle = new StubPty(9000 + ptys.length);
+        ptys.push(handle);
+        return handle;
+      },
+    );
+
+    const ocPolicy: ProviderCliLaunchPolicy = {
+      authRequirement: 'optional',
+      allowLaunchOnProbeFailure: true,
+      allowLaunchOnUnknownAuth: true,
+    };
+
+    let ocMode: 'built_in_models' | 'configured' | 'no_models' | 'probe_error' | 'probe_throws' =
+      'built_in_models';
+    let ocDetectCalls = 0;
+
+    const ocAdapter = makeFakeAdapter(
+      'opencode',
+      'OpenCode',
+      true,
+      () => {
+        if (ocMode === 'probe_throws') {
+          throw new Error('opencode auth list timed out');
+        }
+        if (ocMode === 'probe_error') {
+          return {
+            availability: 'error',
+            authMethod: null,
+            diagnosticWarning: 'Command timed out after 8000ms',
+            detail: 'Command timed out after 8000ms',
+            readiness: {
+              authRequirement: 'optional',
+              launchEligible: true,
+              thirdPartyIntegrations: 'unknown',
+            },
+          };
+        }
+        if (ocMode === 'configured') {
+          return {
+            availability: 'available',
+            authMethod: 'cli_managed',
+            diagnosticWarning: null,
+            detail: 'OpenCode third-party integrations configured.',
+            readiness: {
+              authRequirement: 'optional',
+              launchEligible: true,
+              thirdPartyIntegrations: 'configured',
+            },
+          };
+        }
+        if (ocMode === 'no_models') {
+          return {
+            availability: 'unknown',
+            authMethod: null,
+            diagnosticWarning: null,
+            detail: 'No third-party OpenCode integrations configured. No discoverable models listed.',
+            readiness: {
+              authRequirement: 'optional',
+              launchEligible: true,
+              thirdPartyIntegrations: 'none',
+              builtInOrLocalModelsAvailable: false,
+              discoverableModelCount: 0,
+            },
+          };
+        }
+        return {
+          availability: 'unknown',
+          authMethod: null,
+          diagnosticWarning: null,
+          detail:
+            'No third-party OpenCode integrations configured. Built-in/local models discovered (2 listed; model execution unverified).',
+          readiness: {
+            authRequirement: 'optional',
+            launchEligible: true,
+            thirdPartyIntegrations: 'none',
+            builtInOrLocalModelsAvailable: true,
+            discoverableModelCount: 2,
+          },
+        };
+      },
+      ocPolicy,
+    );
+    const origDetect = ocAdapter.detectCli;
+    ocAdapter.detectCli = async (customPath) => {
+      ocDetectCalls += 1;
+      return origDetect(customPath);
+    };
+
+    const registry = new ProviderRegistry([
+      makeFakeAdapter('antigravity', 'Antigravity', true, () => ({
+        availability: 'unauthenticated',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: 'Run agy acp --login',
+      })),
+      makeFakeAdapter('codex', 'Codex CLI', true, () => ({
+        availability: 'error',
+        authMethod: null,
+        diagnosticWarning: null,
+        detail: 'Codex login status failed',
+      })),
+      ocAdapter,
+    ]);
+
+    envManager = new AgentEnvironmentManager({
+      providerRegistry: registry,
+      terminalManager,
+      preferencesService: prefsService,
+      accountManager,
+    });
+
+    // Case 1: OpenCode installed + empty integrations + built-in models -> launches, auth unverified, Antigravity/Codex blocked
+    const slots1 = await envManager.ensureProjectEnvironments({
+      id: 'p-oc',
+      name: 'OC',
+      rootPath: proj,
+    });
+    expect(ocDetectCalls).toBe(1);
+    expect(slots1.find((s) => s.providerId === 'antigravity')).toMatchObject({
+      authState: 'unauthenticated',
+      terminalState: 'not_created',
+      terminalId: null,
+    });
+    expect(slots1.find((s) => s.providerId === 'codex')).toMatchObject({
+      authState: 'check_failed',
+      terminalState: 'not_created',
+      terminalId: null,
+    });
+    const oc1 = slots1.find((s) => s.providerId === 'opencode')!;
+    expect(oc1).toMatchObject({
+      installState: 'installed',
+      authState: 'unknown',
+      authMethod: null,
+      terminalState: 'cli_running',
+      modelVerificationState: 'unverified',
+      readiness: {
+        authRequirement: 'optional',
+        launchEligible: true,
+        thirdPartyIntegrations: 'none',
+        builtInOrLocalModelsAvailable: true,
+        discoverableModelCount: 2,
+      },
+    });
+    expect(oc1.terminalId).toBeTruthy();
+    expect(spawned).toEqual([{ file: '/opt/homebrew/bin/opencode', args: [] }]);
+
+    // Case 6: Repeated passive ensures & forceRefresh do not create duplicate OpenCode PTYs
+    await envManager.ensureProjectEnvironments({ id: 'p-oc', name: 'OC', rootPath: proj });
+    expect(ptys).toHaveLength(1);
+    // Passive ensure reused healthy running OpenCode slot without even re-probing detectCli
+    expect(ocDetectCalls).toBe(1);
+
+    ocMode = 'configured';
+    const refreshedConfigured = await envManager.refreshProjectEnvironments({
+      id: 'p-oc',
+      name: 'OC',
+      rootPath: proj,
+    });
+    expect(ptys).toHaveLength(1);
+    expect(refreshedConfigured.find((s) => s.providerId === 'opencode')).toMatchObject({
+      terminalId: oc1.terminalId,
+      authState: 'authenticated',
+      authMethod: 'cli_managed',
+      readiness: { thirdPartyIntegrations: 'configured' },
+    });
+
+    // Case 7: Intentionally closed OpenCode terminal (via terminalManager.kill) stays closed on passive refresh
+    terminalManager.kill(oc1.terminalId!);
+    const afterKillPassive = await envManager.ensureProjectEnvironments({
+      id: 'p-oc',
+      name: 'OC',
+      rootPath: proj,
+    });
+    expect(afterKillPassive.find((s) => s.providerId === 'opencode')?.terminalState).toBe('exited');
+    expect(ptys).toHaveLength(1);
+
+    // Case 3: Empty integrations + no discoverable models -> launches via explicit policy on respawn
+    ocMode = 'no_models';
+    const respawnNoModels = await envManager.refreshProjectEnvironments(
+      { id: 'p-oc', name: 'OC', rootPath: proj },
+      { respawnExited: true },
+    );
+    const ocNoModels = respawnNoModels.find((s) => s.providerId === 'opencode')!;
+    expect(ocNoModels.terminalState).toBe('cli_running');
+    expect(ocNoModels.authState).toBe('unknown');
+    expect(ptys).toHaveLength(2);
+
+    // Case 4: Auth probe fails or times out -> diagnosticWarning set, still launches safely when not running
+    terminalManager.kill(ocNoModels.terminalId!);
+    envManager.handleTerminalExit(ocNoModels.terminalId!, 0);
+    ocMode = 'probe_throws';
+    const respawnProbeErr = await envManager.refreshProjectEnvironments(
+      { id: 'p-oc', name: 'OC', rootPath: proj },
+      { respawnExited: true },
+    );
+    const ocProbeErr = respawnProbeErr.find((s) => s.providerId === 'opencode')!;
+    expect(ocProbeErr.authState).toBe('check_failed');
+    expect(ocProbeErr.diagnosticWarning).toContain('timed out');
+    expect(ocProbeErr.terminalState).toBe('cli_running');
+    expect(ptys).toHaveLength(3);
   });
 });

@@ -181,4 +181,66 @@ describe('Phase 3C.1 ChatSessionService & Collab IPC Validation', () => {
       submitChatPromptSchema.safeParse({ projectId: pid, prompt: 'Hi', extra: true }).success,
     ).toBe(false);
   });
+
+  it('reports running OpenCode with built-in models (no external integrations) and probe-failure diagnostics accurately', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agentmux-chat-oc-'));
+    const repoDir = path.join(dir, 'repo-oc');
+    await fs.mkdir(repoDir, { recursive: true });
+    tempDirs.push(dir);
+
+    const gitService = new ProjectGitService(new ProjectFileService());
+    const workspaceService = ProjectWorkspaceService.createFromDirectory(dir, gitService);
+    const project = await workspaceService.add({ rootPath: repoDir, name: 'Repo OC' });
+
+    const slots: AgentEnvironmentSlot[] = [
+      {
+        id: `${project.id}::opencode`,
+        projectId: project.id,
+        providerId: 'opencode',
+        displayName: 'OpenCode',
+        defaultRoleLabel: 'Review & Docs',
+        workingDirectory: repoDir,
+        terminalId: 'term-oc',
+        version: '2.4.5',
+        executablePath: '/opt/homebrew/bin/opencode',
+        installState: 'installed',
+        authState: 'unknown',
+        authMethod: null,
+        authCheckedAt: new Date().toISOString(),
+        terminalState: 'cli_running',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        readiness: {
+          authRequirement: 'optional',
+          launchEligible: true,
+          thirdPartyIntegrations: 'none',
+          builtInOrLocalModelsAvailable: true,
+          discoverableModelCount: 2,
+        },
+        diagnosticWarning: null,
+        detail: 'No third-party OpenCode integrations configured.',
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const chatService = new ChatSessionService({
+      storageDir: dir,
+      projectWorkspaceService: workspaceService,
+      agentEnvironmentManager: {
+        ensureProjectEnvironments: vi.fn(async () => slots),
+      } as unknown as AgentEnvironmentManager,
+      agentActivityService: new AgentActivityService(),
+    });
+
+    const res = await chatService.submitPrompt({
+      projectId: project.id,
+      prompt: 'Check OpenCode readiness',
+      targetProviderId: 'opencode',
+    });
+    expect(res.responseMessage.status).toBe('completed');
+    expect(res.responseMessage.unauthenticatedProviders).toEqual([]);
+    expect(res.responseMessage.content).toContain(
+      'OpenCode (Review & Docs): Installed (v2.4.5) · No external integrations (built-in/local models available; auth unverified) · CLI running (idle) · Model unverified',
+    );
+  });
 });
