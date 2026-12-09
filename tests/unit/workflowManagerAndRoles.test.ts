@@ -12,6 +12,11 @@ import {
   InvalidWorkflowTransitionError,
   WorkflowManager,
 } from '@main/services/orchestration/workflowManager';
+import {
+  PersistenceCorruptFileError,
+  PersistenceMigrationError,
+  UnsupportedSchemaVersionError,
+} from '@main/services/persistence/jsonRepository';
 import { InvalidTaskTransitionError } from '@main/services/orchestration/orchestrationSchemas';
 
 const tempDirs: string[] = [];
@@ -476,7 +481,138 @@ describe('RoleRegistry & WorkflowManager', () => {
     const futureFile = path.join(workflowsDir, `${futureProjectId}.json`);
     const futurePayload = JSON.stringify({ schemaVersion: 99, data: [{ id: 'keep-me' }] });
     await fs.writeFile(futureFile, futurePayload, 'utf8');
-    await expect(manager.listByProject(futureProjectId)).rejects.toThrow(/Unsupported schemaVersion 99/);
+    await expect(manager.listByProject(futureProjectId)).rejects.toThrow(
+      UnsupportedSchemaVersionError,
+    );
     expect(await fs.readFile(futureFile, 'utf8')).toBe(futurePayload);
+  });
+
+  it('M4-02: quarantines an invalid v1 record without erasing valid workflows, and preserves failed migrations and corrupt files', async () => {
+    const dir = await makeTempDir();
+    const workflowsDir = path.join(dir, 'workflows');
+    await fs.mkdir(workflowsDir, { recursive: true });
+    const manager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const now = new Date().toISOString();
+
+    // 1. Mixed valid + invalid v1 workflow in same file -> valid migrates, invalid quarantined
+    const mixedProjectId = crypto.randomUUID();
+    const validWfId = crypto.randomUUID();
+    const mixedFile = path.join(workflowsDir, `${mixedProjectId}.json`);
+    await fs.writeFile(
+      mixedFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        data: [
+          {
+            schemaVersion: 1,
+            id: validWfId,
+            projectId: mixedProjectId,
+            title: 'Valid v1 Workflow',
+            objective: 'Keep me',
+            status: 'completed',
+            mode: 'manual',
+            coordinatorProviderId: null,
+            coordinatorModelId: null,
+            executionSettings: {
+              maxConcurrency: 2,
+              maxConcurrentWriteTasks: 1,
+              defaultMaxRetries: 2,
+              defaultTimeoutMs: 60000,
+              requireApprovalBeforeRun: true,
+              allowWriteActions: false,
+              allowOpenCodeAutoApprove: false,
+            },
+            tasks: [
+              {
+                id: 't1',
+                workflowId: validWfId,
+                projectId: mixedProjectId,
+                title: 'Done',
+                description: 'Done',
+                roleId: 'researcher',
+                priority: 'medium',
+                status: 'completed',
+                dependencies: [],
+                acceptanceCriteria: ['Done'],
+                requiresApproval: false,
+                writeAccessRequired: false,
+                assignedProviderId: 'codex',
+                assignedAccountId: null,
+                assignmentReason: null,
+                executionRunId: null,
+                associatedTerminalId: null,
+                nativeSessionId: null,
+                retryCount: 0,
+                maxRetries: 2,
+                revisionFeedback: null,
+                report: null,
+                evaluation: null,
+                error: null,
+                logs: [],
+                createdAt: now,
+                startedAt: now,
+                completedAt: now,
+              },
+            ],
+            risks: [],
+            planSummary: null,
+            finalReport: null,
+            history: [],
+            createdAt: now,
+            updatedAt: now,
+            approvedAt: now,
+            completedAt: now,
+          },
+          {
+            schemaVersion: 1,
+            id: 'corrupt-id',
+            broken: true,
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const migrated = await manager.listByProject(mixedProjectId);
+    expect(migrated).toHaveLength(1);
+    expect(migrated[0]?.id).toBe(validWfId);
+    expect(migrated[0]?.schemaVersion).toBe(2);
+
+    const filesInDir = await fs.readdir(workflowsDir);
+    const quarantineFiles = filesInDir.filter((f) =>
+      f.startsWith(`${mixedProjectId}.json.v1.quarantine.`),
+    );
+    expect(quarantineFiles).toHaveLength(1);
+    const quarantineContent = JSON.parse(
+      await fs.readFile(path.join(workflowsDir, quarantineFiles[0]!), 'utf8'),
+    ) as { quarantinedItems: Array<{ id: string }> };
+    expect(quarantineContent.quarantinedItems[0]?.id).toBe('corrupt-id');
+
+    // 2. All-invalid v1 file -> fails migration with PersistenceMigrationError and preserves original bytes
+    const failedMigProjectId = crypto.randomUUID();
+    const failedMigFile = path.join(workflowsDir, `${failedMigProjectId}.json`);
+    const failedMigBytes = JSON.stringify({
+      schemaVersion: 1,
+      data: [{ id: 'not-a-uuid', tasks: [] }],
+    });
+    await fs.writeFile(failedMigFile, failedMigBytes, 'utf8');
+    await expect(manager.listByProject(failedMigProjectId)).rejects.toThrow(
+      PersistenceMigrationError,
+    );
+    expect(await fs.readFile(failedMigFile, 'utf8')).toBe(failedMigBytes);
+
+    // 3. Corrupt non-JSON file -> throws PersistenceCorruptFileError and preserves original bytes
+    const corruptProjectId = crypto.randomUUID();
+    const corruptFile = path.join(workflowsDir, `${corruptProjectId}.json`);
+    const corruptBytes = '{broken-json-never-wipe';
+    await fs.writeFile(corruptFile, corruptBytes, 'utf8');
+    await expect(manager.listByProject(corruptProjectId)).rejects.toThrow(
+      PersistenceCorruptFileError,
+    );
+    expect(await fs.readFile(corruptFile, 'utf8')).toBe(corruptBytes);
+
+    // 4. Missing file -> still initializes cleanly to []
+    const missingProjectId = crypto.randomUUID();
+    expect(await manager.listByProject(missingProjectId)).toEqual([]);
   });
 });

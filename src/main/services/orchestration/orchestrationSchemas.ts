@@ -755,6 +755,43 @@ export function migrateWorkflowList(rawData: unknown, fromVersion: number): Work
   return rawData.map((entry) => migrateWorkflowRecord(entry));
 }
 
+/**
+ * Migrates an array of persisted workflow records while isolating individual
+ * invalid legacy entries into `quarantinedItems` rather than discarding valid
+ * workflows. If every non-empty entry fails migration, throws so the original
+ * file is preserved untouched.
+ */
+export function migrateWorkflowListWithQuarantine(
+  rawData: unknown,
+  fromVersion: number,
+): { data: WorkflowRecord[]; quarantinedItems: unknown[] } {
+  if (!Array.isArray(rawData)) {
+    throw new Error(
+      `Expected workflow array during v${fromVersion} -> v${CURRENT_WORKFLOW_SCHEMA_VERSION} migration.`,
+    );
+  }
+  const migrated: WorkflowRecord[] = [];
+  const quarantinedItems: unknown[] = [];
+  const errors: string[] = [];
+
+  for (const entry of rawData) {
+    try {
+      migrated.push(migrateWorkflowRecord(entry));
+    } catch (error) {
+      quarantinedItems.push(entry);
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  if (rawData.length > 0 && migrated.length === 0) {
+    throw new Error(
+      `All ${rawData.length} workflow record(s) failed v${fromVersion} -> v${CURRENT_WORKFLOW_SCHEMA_VERSION} migration: ${errors[0] ?? 'Unknown error'}`,
+    );
+  }
+
+  return { data: migrated, quarantinedItems };
+}
+
 export function buildManualDraftWorkflow(params: {
   projectId: string;
   title: string;

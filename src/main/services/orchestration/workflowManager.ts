@@ -31,7 +31,7 @@ import {
   buildDraftWorkflowFromPlan,
   buildManualDraftWorkflow,
   generatedPlanSchema,
-  migrateWorkflowList,
+  migrateWorkflowListWithQuarantine,
   taskEvaluationRecordSchema,
   taskExecutionLogEntrySchema,
   validateGeneratedPlan,
@@ -115,7 +115,8 @@ export class WorkflowManager {
       workflowListSchema,
       () => [],
       CURRENT_WORKFLOW_SCHEMA_VERSION,
-      migrateWorkflowList,
+      migrateWorkflowListWithQuarantine,
+      { preserveOnError: true },
     );
     this.repos.set(safeId, repo);
     return repo;
