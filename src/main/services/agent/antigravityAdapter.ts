@@ -281,10 +281,12 @@ export class AntigravityAdapter implements ProviderAdapter {
     }
 
     // Never combine --mode plan with --disable-slash-commands (verified to nullify --mode plan).
-    // Prepend a non-slash header if the prompt starts with '/' so it cannot trigger slash commands.
-    const safePrompt = input.prompt.trimStart().startsWith('/')
-      ? `Task Context:\n${input.prompt}`
-      : input.prompt;
+    // Prepend a non-slash/non-flag header if the prompt starts with '/' or '-' and attach via --print=...
+    const trimmedStart = input.prompt.trimStart();
+    const safePrompt =
+      trimmedStart.startsWith('/') || trimmedStart.startsWith('-')
+        ? `Task Context:\n${input.prompt}`
+        : input.prompt;
     const timeoutSec = Math.max(10, Math.ceil((input.timeoutMs ?? 300_000) / 1000));
 
     const args = [
@@ -302,7 +304,7 @@ export class AntigravityAdapter implements ProviderAdapter {
     if (input.resumeNativeConversationId) {
       args.push('--conversation', input.resumeNativeConversationId);
     }
-    args.push('--print', safePrompt);
+    args.push(`--print=${safePrompt}`);
 
     return {
       executable: resolved.executablePath,

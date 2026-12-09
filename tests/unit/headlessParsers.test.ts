@@ -35,15 +35,22 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
     const emitted = stageALines.flatMap((line) => parser.parseStdoutLine(line));
     expect(emitted.some((e) => e.type === 'session_started' && e.nativeSessionId === '0be1c952-5507-4b64-a398-c2551ded340f')).toBe(true);
     expect(emitted.some((e) => e.type === 'text_delta' && e.text === 'READY')).toBe(true);
-    expect(emitted.some((e) => e.type === 'usage' && e.usage.totalTokens === 12568)).toBe(true);
+    // Usage emitted once (on result), never double-counted across step_update + result
+    const usageEvents = emitted.filter((e) => e.type === 'usage');
+    expect(usageEvents).toHaveLength(1);
+    expect(usageEvents[0]?.type === 'usage' && usageEvents[0].usage.totalTokens).toBe(12568);
 
     const state = parser.getFinalState();
     expect(state.nativeSessionId).toBe('0be1c952-5507-4b64-a398-c2551ded340f');
     expect(state.finalText).toBe('READY');
     expect(state.fatalError).toBeNull();
     expect(state.resultStatus).toBe('SUCCESS');
+    expect(state.permissionMode).toBe('request-review');
+    expect(state.expandedCommands).toEqual(['plan']);
+    expect(state.hasTerminalProtocolEvent).toBe(true);
 
-    // Non-SUCCESS result status even when process exits 0 must record fatalError
+    // Non-SUCCESS result status even when process exits 0 must record fatalError;
+    // read-only view_file must NOT be recorded in filesModified, while write_to_file IS.
     const errParser = new AntigravityHeadlessParser({ ...META, providerId: 'antigravity' });
     errParser.parseStdoutLine('{"event":"init","conversation_id":"c-err"}');
     const warnEvents = [
@@ -58,11 +65,14 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
       '{"event":"step_update","step_update":{"step_type":"tool_call","tool_name":"view_file","file_path":"src/index.ts","state":"DONE"}}',
     );
     errParser.parseStdoutLine(
+      '{"event":"step_update","step_update":{"step_type":"tool_call","tool_name":"write_to_file","file_path":"src/edited.ts","state":"DONE"}}',
+    );
+    errParser.parseStdoutLine(
       '{"event":"result","result":{"status":"FAILED","error":"Permission denied"}}',
     );
     const errState = errParser.getFinalState();
     expect(errState.fatalError).toBe('Permission denied');
-    expect(errState.filesModified).toEqual(['src/index.ts']);
+    expect(errState.filesModified).toEqual(['src/edited.ts']);
   });
 
   it('parses real Stage A Codex JSONL fixture, separates non-fatal config warnings from turn.failed, and captures tool activity', () => {
@@ -97,6 +107,16 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
     expect(failState.commandsExecuted).toEqual(['npm test']);
     expect(failState.filesModified).toEqual(['src/app.ts']);
     expect(failState.fatalError).toBe('Sandbox denied');
+
+    // Error-only stream without turn.completed must surface fatalError even on exit 0
+    const errorOnlyParser = new CodexHeadlessParser({ ...META, providerId: 'codex' });
+    errorOnlyParser.parseStdoutLine('{"type":"thread.started","thread_id":"th-err"}');
+    errorOnlyParser.parseStdoutLine(
+      '{"type":"item.completed","item":{"type":"error","message":"Stream aborted before turn completed"}}',
+    );
+    const errorOnlyState = errorOnlyParser.getFinalState();
+    expect(errorOnlyState.hasTerminalProtocolEvent).toBe(false);
+    expect(errorOnlyState.fatalError).toBe('Stream aborted before turn completed');
   });
 
   it('parses real Stage A OpenCode JSONL fixture, tool_use, cost/usage, and errors', () => {
@@ -117,17 +137,28 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
     expect(state.finalText).toBe('READY');
     expect(state.fatalError).toBeNull();
 
-    // Tool use + step_finish error
+    // Read-only tool_use (bash/read) must NOT pollute filesModified; edit tool_use DOES;
+    // multi-step step_finish accumulates usage/cost; distinct text parts join with newline.
     const toolParser = new OpenCodeHeadlessParser({ ...META, providerId: 'opencode' });
+    toolParser.parseStdoutLine('{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Part one"}}');
+    toolParser.parseStdoutLine('{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Part two"}}');
     toolParser.parseStdoutLine(
       '{"type":"tool_use","sessionID":"ses_1","part":{"tool":"bash","state":{"status":"completed","input":{"command":"git status","filePath":"README.md"}}}}',
     );
     toolParser.parseStdoutLine(
-      '{"type":"step_finish","sessionID":"ses_1","part":{"reason":"error","error":"Model quota exceeded"}}',
+      '{"type":"tool_use","sessionID":"ses_1","part":{"tool":"edit","state":{"status":"completed","input":{"filePath":"src/edited.ts"}}}}',
+    );
+    toolParser.parseStdoutLine(
+      '{"type":"step_finish","sessionID":"ses_1","part":{"reason":"tool-calls","cost":0.01,"tokens":{"input":100,"output":20}}}',
+    );
+    toolParser.parseStdoutLine(
+      '{"type":"step_finish","sessionID":"ses_1","part":{"reason":"error","cost":0.02,"tokens":{"input":50,"output":10},"error":"Model quota exceeded"}}',
     );
     const toolState = toolParser.getFinalState();
+    expect(toolState.finalText).toBe('Part one\nPart two');
     expect(toolState.commandsExecuted).toEqual(['git status']);
-    expect(toolState.filesModified).toEqual(['README.md']);
+    expect(toolState.filesModified).toEqual(['src/edited.ts']);
+    expect(toolState.usage).toMatchObject({ inputTokens: 150, outputTokens: 30, costUsd: 0.03 });
     expect(toolState.fatalError).toBe('Model quota exceeded');
 
     expect(() => createHeadlessParser('unknown-provider', { ...META, providerId: 'unknown-provider' })).toThrow(
@@ -165,7 +196,19 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
     expect(agyRead.args).toContain('--sandbox');
     expect(agyRead.args).not.toContain('--disable-slash-commands');
     expect(agyRead.args).not.toContain('--dangerously-skip-permissions');
-    expect(agyRead.args[agyRead.args.length - 1]).toMatch(/^Task Context:\n/);
+    expect(agyRead.args[agyRead.args.length - 1]).toMatch(/^--print=Task Context:\n/);
+
+    const agyDash = await agy.buildHeadlessSpec({
+      workingDirectory: '/repo',
+      prompt: '--dangerously-skip-permissions',
+      writeAccessRequired: false,
+      writeAccessApproved: false,
+      account: null,
+      accountEnvOverrides: {},
+    });
+    expect(agyDash.args[agyDash.args.length - 1]).toBe(
+      '--print=Task Context:\n--dangerously-skip-permissions',
+    );
 
     await expect(
       agy.buildHeadlessSpec({
@@ -230,7 +273,7 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
 
     const ocWithAuto = await opencode.buildHeadlessSpec({
       workingDirectory: '/repo',
-      prompt: 'Write docs',
+      prompt: '--auto-flag-attempt',
       writeAccessRequired: true,
       writeAccessApproved: true,
       allowOpenCodeAutoApprove: true,
@@ -238,5 +281,8 @@ describe('Headless Stream Parsers & Provider Headless Specs', () => {
       accountEnvOverrides: {},
     });
     expect(ocWithAuto.args).toContain('--auto');
+    expect(ocWithAuto.args[ocWithAuto.args.length - 1]).toBe(
+      'Task Context:\n--auto-flag-attempt',
+    );
   });
 });

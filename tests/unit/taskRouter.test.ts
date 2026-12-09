@@ -166,5 +166,29 @@ describe('TaskRouter', () => {
     );
     expect(readDecision.routed).toBe(true);
     expect(readDecision.providerId).toBe('antigravity');
+
+    const noReadCandidates: AgentRoutingCandidate[] = [
+      {
+        providerId: 'custom-write-only',
+        displayName: 'WriteOnly',
+        accountId: null,
+        installed: true,
+        authState: 'authenticated',
+        launchEligible: true,
+        capabilities: {
+          supportsHeadlessJson: true,
+          supportsInteractivePty: true,
+          headlessExecution: { readOnly: false, write: true, accountIsolation: 'cli-default-only' },
+        },
+        activeTaskCount: 0,
+      },
+    ];
+    const noReadDecision = router.routeTask(
+      { id: 'r2', roleId: 'developer', assignedProviderId: null, writeAccessRequired: false },
+      developerRole,
+      noReadCandidates,
+    );
+    expect(noReadDecision.routed).toBe(false);
+    expect(noReadDecision.considered[0]?.reason).toMatch(/read-only/i);
   });
 });

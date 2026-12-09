@@ -13,6 +13,21 @@ export interface HeadlessParserMetadata {
   providerId: ProviderId;
 }
 
+const WRITE_TOOL_NAMES = new Set([
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'sed_file',
+  'notebook_edit',
+  'edit',
+  'write',
+  'patch',
+  'apply_patch',
+  'create_file',
+  'delete_file',
+  'file_change',
+]);
+
 export interface HeadlessParserFinalState {
   nativeSessionId: string | null;
   finalText: string;
@@ -22,6 +37,10 @@ export interface HeadlessParserFinalState {
   fatalError: string | null;
   usage: ExecutionTokenUsage | null;
   resultStatus: string | null;
+  permissionMode: string | null;
+  expandedCommands: string[];
+  hasTerminalProtocolEvent: boolean;
+  hadProtocolErrorItem: boolean;
 }
 
 export interface HeadlessStreamParser {
@@ -62,6 +81,11 @@ abstract class BaseHeadlessParser implements HeadlessStreamParser {
   protected fatalError: string | null = null;
   protected usage: ExecutionTokenUsage | null = null;
   protected resultStatus: string | null = null;
+  protected permissionMode: string | null = null;
+  protected expandedCommands: string[] = [];
+  protected hasTerminalProtocolEvent = false;
+  protected hadProtocolErrorItem = false;
+  protected joinTextPartsWithNewline = false;
   private emittedSessionStarted = false;
 
   constructor(protected readonly meta: HeadlessParserMetadata) {}
@@ -122,8 +146,23 @@ abstract class BaseHeadlessParser implements HeadlessStreamParser {
 
   abstract parseStdoutLine(line: string): NormalizedExecutionEvent[];
 
+  protected joinTextParts(): string {
+    if (!this.joinTextPartsWithNewline) {
+      return this.textDeltas.join('');
+    }
+    let combined = '';
+    for (const part of this.textDeltas) {
+      if (!part) continue;
+      if (combined.length > 0 && !/\s$/.test(combined) && !/^\s/.test(part)) {
+        combined += '\n';
+      }
+      combined += part;
+    }
+    return combined;
+  }
+
   getFinalState(): HeadlessParserFinalState {
-    const joinedDeltas = this.textDeltas.join('');
+    const joinedDeltas = this.joinTextParts();
     const finalText = scrubSensitiveStrings(
       (this.finalResponseText ?? joinedDeltas).trim(),
     );
@@ -136,6 +175,10 @@ abstract class BaseHeadlessParser implements HeadlessStreamParser {
       fatalError: this.fatalError ? scrubSensitiveStrings(this.fatalError) : null,
       usage: this.usage ? { ...this.usage } : null,
       resultStatus: this.resultStatus,
+      permissionMode: this.permissionMode,
+      expandedCommands: [...this.expandedCommands],
+      hasTerminalProtocolEvent: this.hasTerminalProtocolEvent,
+      hadProtocolErrorItem: this.hadProtocolErrorItem,
     };
   }
 }
@@ -167,6 +210,17 @@ export class AntigravityHeadlessParser extends BaseHeadlessParser {
 
     if (eventKind === 'init') {
       const sessionId = asString(record.conversation_id);
+      const initRec = asRecord(record.init);
+      if (initRec) {
+        this.permissionMode = asString(initRec.permission_mode);
+        const expanded = Array.isArray(initRec.expanded_commands)
+          ? initRec.expanded_commands
+          : [];
+        for (const entry of expanded) {
+          const entryRec = asRecord(entry);
+          addUnique(this.expandedCommands, asString(entryRec?.name));
+        }
+      }
       events.push(...this.emitSessionStarted(sessionId));
       return events;
     }
@@ -201,7 +255,9 @@ export class AntigravityHeadlessParser extends BaseHeadlessParser {
         const toolName = asString(update.tool_name) ?? asString(update.name) ?? stepType;
         const filePath = asString(update.file_path) ?? asString(update.path);
         const command = asString(update.command);
-        addUnique(this.filesModified, filePath);
+        if (WRITE_TOOL_NAMES.has(toolName.toLowerCase())) {
+          addUnique(this.filesModified, filePath);
+        }
         addUnique(this.commandsExecuted, command);
         events.push({
           type: 'tool_activity',
@@ -222,22 +278,14 @@ export class AntigravityHeadlessParser extends BaseHeadlessParser {
 
       const usageRec = asRecord(update.usage);
       if (usageRec) {
-        const usage = this.extractAgyUsage(usageRec);
-        this.usage = usage;
-        events.push({
-          type: 'usage',
-          runId: this.meta.runId,
-          workflowId: this.meta.workflowId,
-          taskId: this.meta.taskId,
-          providerId: this.meta.providerId,
-          usage,
-          timestamp: this.now(),
-        });
+        // Store latest cumulative step usage without emitting; result emits the single authoritative usage event.
+        this.usage = this.extractAgyUsage(usageRec);
       }
       return events;
     }
 
     if (eventKind === 'result') {
+      this.hasTerminalProtocolEvent = true;
       const result = asRecord(record.result);
       if (!result) {
         return events;
@@ -323,6 +371,21 @@ export class AntigravityHeadlessParser extends BaseHeadlessParser {
  * Parses `codex exec --json` JSONL output.
  */
 export class CodexHeadlessParser extends BaseHeadlessParser {
+  private lastErrorItemMessage: string | null = null;
+
+  override getFinalState(): HeadlessParserFinalState {
+    const state = super.getFinalState();
+    if (!state.hasTerminalProtocolEvent && state.hadProtocolErrorItem && !state.fatalError) {
+      return {
+        ...state,
+        fatalError: scrubSensitiveStrings(
+          this.lastErrorItemMessage ?? 'Codex stream ended after error item without turn.completed.',
+        ),
+      };
+    }
+    return state;
+  }
+
   parseStdoutLine(line: string): NormalizedExecutionEvent[] {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -377,7 +440,10 @@ export class CodexHeadlessParser extends BaseHeadlessParser {
 
       if (itemType === 'error') {
         // Codex emits config deprecation / unrecognized key notices as item.completed error items.
+        // Treat as non-fatal warning when turn.completed arrives, but fail if stream ends error-only.
         const message = asString(item.message) ?? 'Codex item warning';
+        this.hadProtocolErrorItem = true;
+        this.lastErrorItemMessage = message;
         return this.emitWarning('stdout', message);
       }
 
@@ -442,6 +508,7 @@ export class CodexHeadlessParser extends BaseHeadlessParser {
     }
 
     if (type === 'turn.completed') {
+      this.hasTerminalProtocolEvent = true;
       this.resultStatus = 'completed';
       const usageRec = asRecord(record.usage);
       if (usageRec) {
@@ -489,6 +556,11 @@ export class CodexHeadlessParser extends BaseHeadlessParser {
  * Parses `opencode run --format json` JSONL output.
  */
 export class OpenCodeHeadlessParser extends BaseHeadlessParser {
+  constructor(meta: HeadlessParserMetadata) {
+    super(meta);
+    this.joinTextPartsWithNewline = true;
+  }
+
   parseStdoutLine(line: string): NormalizedExecutionEvent[] {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -555,7 +627,9 @@ export class OpenCodeHeadlessParser extends BaseHeadlessParser {
         asString(inputRec?.file_path) ??
         asString(inputRec?.path);
       const command = asString(inputRec?.command);
-      addUnique(this.filesModified, filePath);
+      if (WRITE_TOOL_NAMES.has(toolName.toLowerCase())) {
+        addUnique(this.filesModified, filePath);
+      }
       addUnique(this.commandsExecuted, command);
       const statusStr = asString(state?.status);
       const phase: 'start' | 'end' =
@@ -580,12 +654,13 @@ export class OpenCodeHeadlessParser extends BaseHeadlessParser {
     }
 
     if (type === 'step_finish') {
+      this.hasTerminalProtocolEvent = true;
       const reason = asString(part?.reason);
       this.resultStatus = reason ?? 'stop';
       const tokensRec = asRecord(part?.tokens);
       if (tokensRec) {
         const cacheRec = asRecord(tokensRec.cache);
-        const usage: ExecutionTokenUsage = {
+        const stepUsage: ExecutionTokenUsage = {
           inputTokens: asNumber(tokensRec.input) ?? 0,
           outputTokens: asNumber(tokensRec.output) ?? 0,
           ...(asNumber(tokensRec.reasoning) !== null
@@ -599,20 +674,47 @@ export class OpenCodeHeadlessParser extends BaseHeadlessParser {
             : {}),
           ...(asNumber(part?.cost) !== null ? { costUsd: asNumber(part?.cost) } : {}),
         };
-        this.usage = usage;
+        const prev = this.usage;
+        this.usage = prev
+          ? {
+              inputTokens: prev.inputTokens + stepUsage.inputTokens,
+              outputTokens: prev.outputTokens + stepUsage.outputTokens,
+              ...(prev.reasoningTokens !== undefined || stepUsage.reasoningTokens !== undefined
+                ? {
+                    reasoningTokens:
+                      (prev.reasoningTokens ?? 0) + (stepUsage.reasoningTokens ?? 0),
+                  }
+                : {}),
+              ...(prev.cachedReadTokens !== undefined || stepUsage.cachedReadTokens !== undefined
+                ? {
+                    cachedReadTokens:
+                      (prev.cachedReadTokens ?? 0) + (stepUsage.cachedReadTokens ?? 0),
+                  }
+                : {}),
+              ...(prev.cachedWriteTokens !== undefined || stepUsage.cachedWriteTokens !== undefined
+                ? {
+                    cachedWriteTokens:
+                      (prev.cachedWriteTokens ?? 0) + (stepUsage.cachedWriteTokens ?? 0),
+                  }
+                : {}),
+              ...(prev.costUsd !== undefined || stepUsage.costUsd !== undefined
+                ? { costUsd: (prev.costUsd ?? 0) + (stepUsage.costUsd ?? 0) }
+                : {}),
+            }
+          : stepUsage;
         events.push({
           type: 'usage',
           runId: this.meta.runId,
           workflowId: this.meta.workflowId,
           taskId: this.meta.taskId,
           providerId: this.meta.providerId,
-          usage,
+          usage: stepUsage,
           timestamp: this.now(),
         });
       }
-      if (reason === 'error') {
+      if (reason === 'error' || reason === 'failed' || reason === 'cancelled') {
         this.fatalError = scrubSensitiveStrings(
-          asString(part?.error) ?? 'OpenCode step finished with error.',
+          asString(part?.error) ?? `OpenCode step finished with ${reason}.`,
         );
       }
       return events;

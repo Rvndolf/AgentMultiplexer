@@ -475,7 +475,10 @@ export class OpenCodeAdapter implements ProviderAdapter {
     if (input.title) {
       args.push('--title', input.title);
     }
-    args.push(input.prompt);
+    const safePrompt = input.prompt.trimStart().startsWith('-')
+      ? `Task Context:\n${input.prompt}`
+      : input.prompt;
+    args.push(safePrompt);
 
     return {
       executable: resolved.executablePath,

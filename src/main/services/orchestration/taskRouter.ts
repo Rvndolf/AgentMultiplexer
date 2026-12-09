@@ -150,6 +150,19 @@ export class TaskRouter {
         });
         continue;
       }
+      if (
+        !task.writeAccessRequired &&
+        candidate.capabilities.headlessExecution &&
+        !candidate.capabilities.headlessExecution.readOnly
+      ) {
+        considered.push({
+          providerId: candidate.providerId,
+          eligible: false,
+          score: -1,
+          reason: 'Provider does not support headless read-only execution',
+        });
+        continue;
+      }
 
       let score = 0;
       const reasons: string[] = [];
