@@ -79,6 +79,37 @@ export interface ApproveWorkflowOptions {
   approvedBy?: string;
 }
 
+export interface AtomicRetryOptions {
+  reason: string;
+  auto?: boolean;
+  expectedFailureKind?: TaskFailureKind;
+}
+
+export type AtomicRetryReason =
+  | 'retried'
+  | 'workflow_terminal'
+  | 'workflow_not_running'
+  | 'auto_retry_disabled'
+  | 'task_not_found'
+  | 'invalid_task_status'
+  | 'unexpected_failure_kind'
+  | 'incomplete_dependencies'
+  | 'budget_exhausted';
+
+export interface AtomicRetryOutcome {
+  workflow: WorkflowRecord;
+  retried: boolean;
+  reason: AtomicRetryReason;
+  message: string;
+  nextStatus: WorkflowTaskStatus | null;
+}
+
+export type ScheduleRevisionReason =
+  | 'scheduled'
+  | 'budget_exhausted'
+  | 'workflow_not_running'
+  | 'invalid_task_status';
+
 /**
  * Deterministic workflow persistence, lifecycle, and state-transition authority.
  * Serializes read-modify-write operations per project to prevent concurrent races.
@@ -1072,33 +1103,255 @@ export class WorkflowManager {
   }
 
   /**
+   * Atomically validates eligibility, increments retryCount once, transitions
+   * the task (preserving write-approval gates), and reopens a failed workflow
+   * when appropriate — all under a single project lock.
+   */
+  async retryTaskAtomic(
+    workflowId: string,
+    taskId: string,
+    options: AtomicRetryOptions,
+  ): Promise<AtomicRetryOutcome> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+
+      const existing = list[idx]!;
+      const task = existing.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          retried: false,
+          reason: 'task_not_found',
+          message: `Task "${taskId}" not found in workflow "${workflowId}".`,
+          nextStatus: null,
+        };
+      }
+
+      if (existing.status === 'completed' || existing.status === 'cancelled') {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          retried: false,
+          reason: 'workflow_terminal',
+          message: `Cannot retry task "${taskId}" on ${existing.status} workflow.`,
+          nextStatus: task.status,
+        };
+      }
+
+      if (options.auto) {
+        if (existing.status !== 'running') {
+          return {
+            workflow: this.cloneWorkflow(existing),
+            retried: false,
+            reason: 'workflow_not_running',
+            message: `Auto-retry skipped because workflow status is "${existing.status}".`,
+            nextStatus: task.status,
+          };
+        }
+        if (existing.executionSettings.autoRetryTransientFailures !== true) {
+          return {
+            workflow: this.cloneWorkflow(existing),
+            retried: false,
+            reason: 'auto_retry_disabled',
+            message: 'Automatic transient retry is disabled for this workflow.',
+            nextStatus: task.status,
+          };
+        }
+        if (task.status !== 'failed') {
+          return {
+            workflow: this.cloneWorkflow(existing),
+            retried: false,
+            reason: 'invalid_task_status',
+            message: `Auto-retry skipped because task status is "${task.status}".`,
+            nextStatus: task.status,
+          };
+        }
+        if (
+          options.expectedFailureKind &&
+          task.lastFailureKind !== options.expectedFailureKind
+        ) {
+          return {
+            workflow: this.cloneWorkflow(existing),
+            retried: false,
+            reason: 'unexpected_failure_kind',
+            message: `Auto-retry skipped because failure kind is "${task.lastFailureKind ?? 'null'}".`,
+            nextStatus: task.status,
+          };
+        }
+      } else if (task.status !== 'failed' && task.status !== 'blocked') {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          retried: false,
+          reason: 'invalid_task_status',
+          message: `Cannot retry task "${taskId}" from status "${task.status}".`,
+          nextStatus: task.status,
+        };
+      }
+
+      const incompleteDeps = task.dependencies.filter((depId) => {
+        const dep = existing.tasks.find((t) => t.id === depId);
+        return dep?.status !== 'completed';
+      });
+      if (incompleteDeps.length > 0) {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          retried: false,
+          reason: 'incomplete_dependencies',
+          message: `Cannot retry task "${taskId}" while dependencies remain incomplete: ${incompleteDeps.join(', ')}`,
+          nextStatus: task.status,
+        };
+      }
+
+      if (task.retryCount >= task.maxRetries) {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          retried: false,
+          reason: 'budget_exhausted',
+          message: `Task "${task.id}" has exhausted its retry budget (${task.retryCount}/${task.maxRetries}).`,
+          nextStatus: task.status,
+        };
+      }
+
+      const nextStatus: WorkflowTaskStatus =
+        task.writeAccessRequired && task.requiresApproval ? 'awaiting_approval' : 'ready';
+      assertValidTaskTransition(task.id, task.status, nextStatus);
+
+      const draft = this.cloneWorkflow(existing);
+      const draftTask = draft.tasks.find((t) => t.id === taskId)!;
+      const fromTaskStatus = draftTask.status;
+
+      draftTask.retryCount += 1;
+      draftTask.status = nextStatus;
+      draftTask.error = null;
+      draftTask.executionRunId = null;
+      draftTask.nativeSessionId = null;
+      draftTask.completedAt = null;
+      draftTask.blockedReasonKind = null;
+      draftTask.lastFailureKind = null;
+
+      this.appendEvent(
+        draft,
+        'task_retry',
+        `Scheduled retry ${draftTask.retryCount}/${draftTask.maxRetries} for "${draftTask.title}": ${options.reason}`,
+        draftTask.id,
+        { retryCount: draftTask.retryCount, maxRetries: draftTask.maxRetries, auto: Boolean(options.auto) },
+      );
+      this.appendEvent(
+        draft,
+        'task_transition',
+        `Retry scheduled: ${options.reason}`,
+        draftTask.id,
+        { from: fromTaskStatus, to: nextStatus },
+      );
+
+      if (!options.auto && draft.status === 'failed') {
+        if (!VALID_WORKFLOW_TRANSITIONS.failed.includes('running')) {
+          throw new InvalidWorkflowTransitionError(draft.id, draft.status, 'running');
+        }
+        draft.status = 'running';
+        draft.completedAt = null;
+        draft.finalReport = null;
+        this.appendEvent(
+          draft,
+          'workflow_started',
+          `Workflow reopened for task "${taskId}" retry.`,
+        );
+      }
+
+      draft.updatedAt = new Date().toISOString();
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+
+      return {
+        workflow: cloned,
+        retried: true,
+        reason: 'retried',
+        message: `Retry ${draftTask.retryCount}/${draftTask.maxRetries} scheduled -> ${nextStatus}.`,
+        nextStatus,
+      };
+    });
+  }
+
+  /**
    * Atomically schedules a bounded evaluation-driven revision for a task in
    * 'revision_required' state without altering approval gates or write permissions.
    */
   async scheduleTaskRevision(
     workflowId: string,
     taskId: string,
-    revisionFeedback: string,
-  ): Promise<{ workflow: WorkflowRecord; scheduled: boolean; nextStatus: WorkflowTaskStatus }> {
-    const { workflow, result } = await this.mutateWorkflow(workflowId, (wf) => {
-      const task = wf.tasks.find((t) => t.id === taskId);
-      if (!task) {
+    revisionFeedback?: string,
+  ): Promise<{
+    workflow: WorkflowRecord;
+    scheduled: boolean;
+    reason: ScheduleRevisionReason;
+    nextStatus: WorkflowTaskStatus;
+  }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      const existingTask = existing.tasks.find((t) => t.id === taskId);
+      if (!existingTask) {
         throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
       }
-      if (wf.status !== 'running' || task.status !== 'revision_required') {
-        return { scheduled: false, nextStatus: task.status };
+
+      if (existingTask.status !== 'revision_required') {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          scheduled: false,
+          reason: 'invalid_task_status',
+          nextStatus: existingTask.status,
+        };
+      }
+      if (existing.status !== 'running') {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          scheduled: false,
+          reason: 'workflow_not_running',
+          nextStatus: existingTask.status,
+        };
       }
 
-      const currentRevisions = task.revisionCount ?? 0;
+      const currentRevisions = existingTask.revisionCount ?? 0;
       const maxRevisions =
-        task.maxRevisions ?? wf.executionSettings.defaultMaxRevisions ?? 2;
+        existingTask.maxRevisions ?? existing.executionSettings.defaultMaxRevisions ?? 2;
       if (currentRevisions >= maxRevisions) {
-        return { scheduled: false, nextStatus: task.status };
+        return {
+          workflow: this.cloneWorkflow(existing),
+          scheduled: false,
+          reason: 'budget_exhausted',
+          nextStatus: existingTask.status,
+        };
       }
 
+      const draft = this.cloneWorkflow(existing);
+      const task = draft.tasks.find((t) => t.id === taskId)!;
       const nextRevision = currentRevisions + 1;
       const depsCompleted = task.dependencies.every((depId) => {
-        const dep = wf.tasks.find((t) => t.id === depId);
+        const dep = draft.tasks.find((t) => t.id === depId);
         return dep?.status === 'completed';
       });
       const nextStatus: WorkflowTaskStatus =
@@ -1111,7 +1364,9 @@ export class WorkflowManager {
       assertValidTaskTransition(task.id, task.status, nextStatus);
 
       task.revisionCount = nextRevision;
-      task.revisionFeedback = revisionFeedback.slice(0, 4000);
+      if (revisionFeedback !== undefined) {
+        task.revisionFeedback = revisionFeedback.slice(0, 4000);
+      }
       task.error = null;
       task.executionRunId = null;
       task.nativeSessionId = null;
@@ -1120,21 +1375,136 @@ export class WorkflowManager {
       task.status = nextStatus;
 
       this.appendEvent(
-        wf,
+        draft,
         'task_revision_requested',
         `Scheduled revision ${nextRevision}/${maxRevisions} for "${task.title}" -> ${nextStatus}.`,
         task.id,
         { revisionCount: nextRevision, maxRevisions, nextStatus },
       );
 
-      return { scheduled: true, nextStatus };
-    });
+      draft.updatedAt = new Date().toISOString();
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
 
-    return {
-      workflow,
-      scheduled: result.scheduled,
-      nextStatus: result.nextStatus,
-    };
+      return {
+        workflow: cloned,
+        scheduled: true,
+        reason: 'scheduled',
+        nextStatus,
+      };
+    });
+  }
+
+  /**
+   * Atomically transitions any tasks left in 'revision_required' (e.g., deferred
+   * when a workflow was paused mid-evaluation) once the workflow is running again.
+   */
+  async resumeDeferredRevisions(
+    workflowId: string,
+  ): Promise<{ workflow: WorkflowRecord; scheduledTaskIds: string[]; exhaustedTaskIds: string[] }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const existing = list[idx]!;
+      if (existing.status !== 'running') {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          scheduledTaskIds: [],
+          exhaustedTaskIds: [],
+        };
+      }
+
+      const draft = this.cloneWorkflow(existing);
+      const scheduledTaskIds: string[] = [];
+      const exhaustedTaskIds: string[] = [];
+      const now = new Date().toISOString();
+
+      for (const task of draft.tasks) {
+        if (task.status !== 'revision_required') {
+          continue;
+        }
+        const currentRevisions = task.revisionCount ?? 0;
+        const maxRevisions =
+          task.maxRevisions ?? draft.executionSettings.defaultMaxRevisions ?? 2;
+        if (currentRevisions >= maxRevisions) {
+          assertValidTaskTransition(task.id, task.status, 'failed');
+          task.status = 'failed';
+          task.completedAt = now;
+          task.lastFailureKind = 'permanent';
+          task.error = `Revision limit exhausted (${currentRevisions}/${maxRevisions}).`;
+          exhaustedTaskIds.push(task.id);
+          this.appendEvent(
+            draft,
+            'task_transition',
+            `Revision budget exhausted (${currentRevisions}/${maxRevisions}) on resume.`,
+            task.id,
+            { from: 'revision_required', to: 'failed' },
+          );
+          continue;
+        }
+
+        const nextRevision = currentRevisions + 1;
+        const depsCompleted = task.dependencies.every((depId) => {
+          const dep = draft.tasks.find((t) => t.id === depId);
+          return dep?.status === 'completed';
+        });
+        const nextStatus: WorkflowTaskStatus =
+          task.writeAccessRequired && task.requiresApproval
+            ? 'awaiting_approval'
+            : depsCompleted
+              ? 'ready'
+              : 'pending';
+
+        assertValidTaskTransition(task.id, task.status, nextStatus);
+        task.revisionCount = nextRevision;
+        task.error = null;
+        task.executionRunId = null;
+        task.nativeSessionId = null;
+        task.completedAt = null;
+        task.blockedReasonKind = null;
+        task.status = nextStatus;
+        scheduledTaskIds.push(task.id);
+        this.appendEvent(
+          draft,
+          'task_revision_requested',
+          `Resumed deferred revision ${nextRevision}/${maxRevisions} for "${task.title}" -> ${nextStatus}.`,
+          task.id,
+          { revisionCount: nextRevision, maxRevisions, nextStatus },
+        );
+      }
+
+      if (scheduledTaskIds.length === 0 && exhaustedTaskIds.length === 0) {
+        return {
+          workflow: this.cloneWorkflow(existing),
+          scheduledTaskIds: [],
+          exhaustedTaskIds: [],
+        };
+      }
+
+      draft.updatedAt = now;
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, scheduledTaskIds, exhaustedTaskIds };
+    });
   }
 
   /**

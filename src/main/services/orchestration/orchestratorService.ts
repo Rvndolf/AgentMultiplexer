@@ -306,6 +306,7 @@ export class OrchestratorService {
 
       if (!this.cancellingWorkflows.has(workflowId)) {
         this.activeWorkflowProjects.set(resumed.id, resumed.projectId);
+        await this.deps.workflowManager.resumeDeferredRevisions(workflowId);
         await this.scheduleWorkflow(workflowId);
       }
       return this.deps.workflowManager.getOrThrow(workflowId);
@@ -386,49 +387,60 @@ export class OrchestratorService {
   }
 
   async retryTask(workflowId: string, taskId: string, reason: string): Promise<WorkflowRecord> {
-    const initialWf = await this.deps.workflowManager.getOrThrow(workflowId);
-    const initialTask = initialWf.tasks.find((t) => t.id === taskId);
-    if (!initialTask) {
-      throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+    if (this.cancellingWorkflows.has(workflowId)) {
+      throw new Error(`Cannot retry task "${taskId}" while workflow "${workflowId}" is cancelling.`);
     }
-    if (initialTask.status !== 'failed' && initialTask.status !== 'blocked') {
-      throw new Error(
-        `Cannot retry task "${taskId}" from status "${initialTask.status}".`,
-      );
-    }
-    const incompleteDeps = initialTask.dependencies.filter((depId) => {
-      const dep = initialWf.tasks.find((t) => t.id === depId);
-      return dep?.status !== 'completed';
+
+    const outcome = await this.deps.workflowManager.retryTaskAtomic(workflowId, taskId, {
+      reason,
+      auto: false,
     });
-    if (incompleteDeps.length > 0) {
+    if (!outcome.retried) {
+      throw new Error(outcome.message);
+    }
+
+    if (outcome.workflow.status === 'running' && !this.cancellingWorkflows.has(workflowId)) {
+      this.activeWorkflowProjects.set(outcome.workflow.id, outcome.workflow.projectId);
+      await this.scheduleWorkflow(workflowId);
+    }
+    return this.deps.workflowManager.getOrThrow(workflowId);
+  }
+
+  /**
+   * Explicitly resumes a task sitting in 'revision_required' (for example after
+   * a pause or manual intervention) while respecting revision budgets and approvals.
+   */
+  async resumeRevisionTask(
+    workflowId: string,
+    taskId: string,
+    revisionFeedback?: string,
+  ): Promise<WorkflowRecord> {
+    if (this.cancellingWorkflows.has(workflowId)) {
       throw new Error(
-        `Cannot retry task "${taskId}" while dependencies remain incomplete: ${incompleteDeps.join(', ')}`,
+        `Cannot resume revision for task "${taskId}" while workflow "${workflowId}" is cancelling.`,
       );
     }
 
-    const nextStatus: WorkflowTaskStatus =
-      initialTask.writeAccessRequired && initialTask.requiresApproval
-        ? 'awaiting_approval'
-        : 'ready';
-
-    await this.deps.workflowManager.incrementTaskRetry(workflowId, taskId, reason, {
-      failureKind: null,
-    });
-    await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, nextStatus, {
-      reason: `Retry scheduled: ${reason}`,
-      error: null,
-      blockedReasonKind: null,
-      lastFailureKind: null,
-    });
-    const wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (wf.status === 'failed') {
-      await this.deps.workflowManager.transitionWorkflowStatus(
-        workflowId,
-        'running',
-        `Workflow reopened for task "${taskId}" retry.`,
+    const res = await this.deps.workflowManager.scheduleTaskRevision(
+      workflowId,
+      taskId,
+      revisionFeedback,
+    );
+    if (!res.scheduled) {
+      if (res.reason === 'budget_exhausted') {
+        throw new Error(`Revision budget exhausted for task "${taskId}".`);
+      }
+      if (res.reason === 'workflow_not_running') {
+        throw new Error(
+          `Cannot resume revision for task "${taskId}" while workflow status is "${res.workflow.status}".`,
+        );
+      }
+      throw new Error(
+        `Cannot resume revision for task "${taskId}" from status "${res.nextStatus}".`,
       );
     }
-    this.activeWorkflowProjects.set(wf.id, wf.projectId);
+
+    this.activeWorkflowProjects.set(res.workflow.id, res.workflow.projectId);
     await this.scheduleWorkflow(workflowId);
     return this.deps.workflowManager.getOrThrow(workflowId);
   }
@@ -1142,40 +1154,31 @@ export class OrchestratorService {
           },
         );
 
-        const postRevisionCheck = await this.deps.workflowManager.getOrThrow(workflow.id);
-        if (
-          postRevisionCheck.status === 'running' &&
-          !this.cancellingWorkflows.has(workflow.id) &&
-          !controller.signal.aborted
-        ) {
-          const { scheduled } = await this.deps.workflowManager.scheduleTaskRevision(
+        if (!this.cancellingWorkflows.has(workflow.id) && !controller.signal.aborted) {
+          const revResult = await this.deps.workflowManager.scheduleTaskRevision(
             workflow.id,
             task.id,
             feedback,
           );
-          if (!scheduled) {
-            const latestRevTask = (
-              await this.deps.workflowManager.getOrThrow(workflow.id)
-            ).tasks.find((t) => t.id === task.id);
-            if (latestRevTask && latestRevTask.status === 'revision_required') {
-              const revCount = latestRevTask.revisionCount ?? 0;
-              const maxRev =
-                latestRevTask.maxRevisions ??
-                postRevisionCheck.executionSettings.defaultMaxRevisions ??
-                2;
-              await this.deps.workflowManager.transitionTaskStatus(
-                workflow.id,
-                task.id,
-                'failed',
-                {
-                  error: `Revision limit exhausted (${revCount}/${maxRev}): ${
-                    finalVerdict.evaluation?.summary ?? feedback
-                  }`.slice(0, 4000),
-                  reason: `Revision budget exhausted (${revCount}/${maxRev}).`,
-                  lastFailureKind: 'permanent',
-                },
-              );
-            }
+          if (!revResult.scheduled && revResult.reason === 'budget_exhausted') {
+            const latestRevTask = revResult.workflow.tasks.find((t) => t.id === task.id);
+            const revCount = latestRevTask?.revisionCount ?? 0;
+            const maxRev =
+              latestRevTask?.maxRevisions ??
+              revResult.workflow.executionSettings.defaultMaxRevisions ??
+              2;
+            await this.deps.workflowManager.transitionTaskStatus(
+              workflow.id,
+              task.id,
+              'failed',
+              {
+                error: `Revision limit exhausted (${revCount}/${maxRev}): ${
+                  finalVerdict.evaluation?.summary ?? feedback
+                }`.slice(0, 4000),
+                reason: `Revision budget exhausted (${revCount}/${maxRev}).`,
+                lastFailureKind: 'permanent',
+              },
+            );
           }
         }
         return;
@@ -1292,24 +1295,19 @@ export class OrchestratorService {
       return;
     }
 
-    const latest = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (latest.status !== 'running' || latest.executionSettings.autoRetryTransientFailures !== true) {
-      return;
+    try {
+      await this.deps.workflowManager.retryTaskAtomic(workflowId, taskId, {
+        reason: `Auto-retry after transient failure: ${reason}`,
+        auto: true,
+        expectedFailureKind: failureKind,
+      });
+    } catch (error) {
+      this.logger.warn('Automatic transient retry failed safely', {
+        workflowId,
+        taskId,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-    const task = latest.tasks.find((t) => t.id === taskId);
-    if (!task || task.status !== 'failed' || task.retryCount >= task.maxRetries) {
-      return;
-    }
-
-    await this.deps.workflowManager.incrementTaskRetry(workflowId, taskId, reason, {
-      failureKind,
-    });
-    const nextStatus: WorkflowTaskStatus =
-      task.writeAccessRequired && task.requiresApproval ? 'awaiting_approval' : 'ready';
-    await this.deps.workflowManager.transitionTaskStatus(workflowId, taskId, nextStatus, {
-      reason: `Auto-retry scheduled after transient failure: ${reason}`,
-      error: null,
-    });
   }
 
   private buildFinalReport(

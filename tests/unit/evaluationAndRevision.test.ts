@@ -403,4 +403,207 @@ describe('Phase 4 Milestone 4 Stage B — Bounded Revision and Retry Orchestrati
     expect(reloaded.status).toBe('cancelled');
     expect(reloaded.tasks[0]?.status).toBe('cancelled');
   });
+
+  it('M4-03: handles simultaneous retryTask calls atomically, rejects cancelled/completed workflows, preserves write approval, and handles auto-retry cancellation races safely', async () => {
+    const { project, workflowManager, orchestrator } = await createHarness();
+    let failFirst = true;
+
+    orchestrator.setDispatcher({
+      dispatch: async (ctx) => {
+        if (ctx.task.id === 't1' && failFirst) {
+          return { status: 'failed', error: 'Transient glitch' };
+        }
+        return { status: 'completed', report: makeReport(ctx.task.id) };
+      },
+    });
+
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Concurrent Retry',
+      objective: 'Test atomic retry',
+      executionSettings: { defaultMaxRetries: 3 },
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wf.id);
+    await orchestrator.startWorkflow(wf.id);
+    await orchestrator.waitForWorkflowCompletion(wf.id);
+
+    // 1. Two simultaneous retryTask() calls -> exactly 1 succeeds, retryCount === 1
+    failFirst = false;
+    const [r1, r2] = await Promise.allSettled([
+      orchestrator.retryTask(wf.id, 't1', 'First click'),
+      orchestrator.retryTask(wf.id, 't1', 'Double click'),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    const completedWf = await orchestrator.waitForWorkflowCompletion(wf.id);
+    expect(completedWf.status).toBe('completed');
+    expect(completedWf.tasks[0]?.retryCount).toBe(1);
+
+    // 2. Retry inside completed workflow is rejected without mutating state
+    await expect(orchestrator.retryTask(wf.id, 't1', 'After complete')).rejects.toThrow(
+      /completed workflow/i,
+    );
+
+    // 3. Retry inside cancelled workflow is rejected without mutating state
+    const wfCancelled = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Cancelled Retry',
+      objective: 'Reject retry on cancelled',
+      tasks: [makeTask('tc')],
+    });
+    await workflowManager.approveWorkflow(wfCancelled.id);
+    await workflowManager.transitionWorkflowStatus(wfCancelled.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfCancelled.id, 'tc', 'ready');
+    await workflowManager.transitionTaskStatus(wfCancelled.id, 'tc', 'assigned');
+    await workflowManager.transitionTaskStatus(wfCancelled.id, 'tc', 'running');
+    await workflowManager.transitionTaskStatus(wfCancelled.id, 'tc', 'failed', { error: 'Fail' });
+    await orchestrator.cancelWorkflow(wfCancelled.id, 'Cancelled');
+    await expect(orchestrator.retryTask(wfCancelled.id, 'tc', 'Should fail')).rejects.toThrow(
+      /cancelled workflow/i,
+    );
+
+    // 4. Write task retry preserves requiresApproval -> awaiting_approval
+    const wfWrite = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Write Retry Approval',
+      objective: 'Preserve write approval on retry',
+      tasks: [makeTask('tw', { roleId: 'developer', writeAccessRequired: true })],
+    });
+    await workflowManager.approveWorkflow(wfWrite.id, { allowWriteActions: false });
+    await workflowManager.transitionWorkflowStatus(wfWrite.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfWrite.id, 'tw', 'awaiting_approval');
+    await workflowManager.transitionTaskStatus(wfWrite.id, 'tw', 'blocked', {
+      reason: 'Manually blocked',
+      blockedReasonKind: 'evaluator',
+    });
+    const idlePromise = orchestrator.waitForWorkflowIdle(wfWrite.id);
+    const retriedWrite = await orchestrator.retryTask(wfWrite.id, 'tw', 'Retry write');
+    await idlePromise;
+    expect(retriedWrite.tasks[0]?.status).toBe('awaiting_approval');
+    expect(retriedWrite.tasks[0]?.requiresApproval).toBe(true);
+    expect(retriedWrite.tasks[0]?.retryCount).toBe(1);
+
+    // 5. Auto-retry racing with cancelWorkflow -> no unhandled rejection, no burned retryCount
+    const autoStarted = createDeferred<void>();
+    const autoGate = createDeferred<{ status: 'failed'; error: string }>();
+    const autoHarness = await createHarness();
+    autoHarness.orchestrator.setDispatcher({
+      dispatch: async () => {
+        autoStarted.resolve();
+        return autoGate.promise;
+      },
+    });
+    const wfAuto = await autoHarness.workflowManager.createManual({
+      projectId: autoHarness.project.id,
+      title: 'Auto-Retry Cancel Race',
+      objective: 'Race auto-retry against cancel',
+      executionSettings: { autoRetryTransientFailures: true, defaultMaxRetries: 2 },
+      tasks: [makeTask('ta')],
+    });
+    await autoHarness.workflowManager.approveWorkflow(wfAuto.id);
+    await autoHarness.orchestrator.startWorkflow(wfAuto.id);
+    await autoStarted.promise;
+
+    const cancelPromise = autoHarness.orchestrator.cancelWorkflow(wfAuto.id, 'Stop now');
+    autoGate.resolve({ status: 'failed', error: 'Transient network reset' });
+    const afterCancel = await cancelPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(afterCancel.status).toBe('cancelled');
+    expect(afterCancel.tasks[0]?.status).toBe('cancelled');
+    expect(afterCancel.tasks[0]?.retryCount).toBe(0);
+  });
+
+  it('M4-05 & M4-09B: pause during revision preserves revision_required without exhausting budget, and resume/resumeRevisionTask schedules safely', async () => {
+    const { project, workflowManager, orchestrator } = await createHarness();
+    const evalStarted = createDeferred<void>();
+    const evalGate = createDeferred<{
+      verdict: 'revision_required';
+      revisionFeedback: string;
+    }>();
+    let attempt = 0;
+
+    orchestrator.setDispatcher({
+      dispatch: async (ctx) => {
+        attempt += 1;
+        return {
+          status: 'completed',
+          report: makeReport(ctx.task.id, { summary: `Attempt ${attempt}` }),
+        };
+      },
+    });
+
+    orchestrator.setEvaluator({
+      evaluate: async () => {
+        if (attempt === 1) {
+          evalStarted.resolve();
+          return evalGate.promise;
+        }
+        return { verdict: 'completed' };
+      },
+    });
+
+    const wf = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Pause During Revision',
+      objective: 'Preserve revision_required across pause and resume cleanly',
+      executionSettings: { defaultMaxRevisions: 2, defaultMaxRetries: 2 },
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wf.id);
+    await orchestrator.startWorkflow(wf.id);
+    await evalStarted.promise;
+
+    // Pause workflow while evaluator is running, then resolve evaluator with revision_required
+    await orchestrator.pauseWorkflow(wf.id);
+    evalGate.resolve({
+      verdict: 'revision_required',
+      revisionFeedback: 'Add missing unit test',
+    });
+
+    await vi.waitFor(async () => {
+      const mid = await workflowManager.getOrThrow(wf.id);
+      expect(mid.tasks[0]?.status).toBe('revision_required');
+    });
+
+    const pausedMid = await workflowManager.getOrThrow(wf.id);
+    expect(pausedMid.status).toBe('paused');
+    expect(pausedMid.tasks[0]?.status).toBe('revision_required');
+    expect(pausedMid.tasks[0]?.revisionCount).toBe(0);
+    expect(pausedMid.tasks[0]?.error).toBeNull();
+
+    // Resuming workflow schedules the deferred revision (revisionCount -> 1, retryCount stays 0)
+    await orchestrator.resumeWorkflow(wf.id);
+    const done = await orchestrator.waitForWorkflowCompletion(wf.id);
+    expect(done.status).toBe('completed');
+    expect(attempt).toBe(2);
+    expect(done.tasks[0]?.revisionCount).toBe(1);
+    expect(done.tasks[0]?.retryCount).toBe(0);
+
+    // M4-09B: Explicit resumeRevisionTask respects revision budget
+    const wfManualRev = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Manual Resume Revision',
+      objective: 'Test resumeRevisionTask budget enforcement',
+      executionSettings: { defaultMaxRevisions: 1 },
+      tasks: [makeTask('tm')],
+    });
+    await workflowManager.approveWorkflow(wfManualRev.id);
+    await workflowManager.transitionWorkflowStatus(wfManualRev.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfManualRev.id, 'tm', 'ready');
+    await workflowManager.transitionTaskStatus(wfManualRev.id, 'tm', 'assigned');
+    await workflowManager.transitionTaskStatus(wfManualRev.id, 'tm', 'running');
+    await workflowManager.transitionTaskStatus(wfManualRev.id, 'tm', 'evaluating');
+    await workflowManager.transitionTaskStatus(wfManualRev.id, 'tm', 'revision_required', {
+      revisionFeedback: 'Fix edge case',
+    });
+    await orchestrator.resumeRevisionTask(wfManualRev.id, 'tm', 'Updated feedback');
+    const manualDone = await orchestrator.waitForWorkflowCompletion(wfManualRev.id);
+    expect(manualDone.status).toBe('completed');
+    expect(manualDone.tasks[0]?.revisionCount).toBe(1);
+    expect(manualDone.tasks[0]?.retryCount).toBe(0);
+  });
 });
