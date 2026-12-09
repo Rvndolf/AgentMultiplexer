@@ -1,3 +1,5 @@
+import type { ProviderHeadlessCapabilities } from './execution';
+
 export type CoreProviderId = 'antigravity' | 'codex' | 'opencode';
 
 /**
@@ -46,6 +48,7 @@ export interface ProviderCapabilities {
   supportsModelSelection: boolean;
   supportsAvailabilityReporting: boolean;
   cliLaunchPolicy?: ProviderCliLaunchPolicy;
+  headlessExecution?: ProviderHeadlessCapabilities;
 }
 
 export interface ProviderInfo {

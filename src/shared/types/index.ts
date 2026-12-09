@@ -8,6 +8,7 @@ export * from './activity';
 export * from './chat';
 export * from './task';
 export * from './coordinator';
+export * from './execution';
 export * from './orchestration';
 export * from './project';
 export * from './settings';
