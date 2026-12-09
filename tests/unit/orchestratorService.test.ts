@@ -1327,4 +1327,233 @@ describe('OrchestratorService', () => {
     expect(cancelled.status).toBe('cancelled');
     expect(cancelled.tasks[0]?.status).toBe('cancelled');
   });
+
+  it('Milestone 3 hardening: persists executionRunId/nativeSessionId & timeout reports, isolates single-task cancelTask, and blocks unsupported assignedAccountId', async () => {
+    const dir = await makeTempDir();
+    const repoDir = path.join(dir, 'repo');
+    await fs.mkdir(repoDir, { recursive: true });
+    await fs.writeFile(path.join(repoDir, 'package.json'), '{"name":"repo"}\n', 'utf8');
+
+    const fileService = new ProjectFileService();
+    const gitService = new ProjectGitService(fileService);
+    const workspaceService = ProjectWorkspaceService.createFromDirectory(dir, gitService);
+    const project = await workspaceService.add({ rootPath: repoDir, name: 'M3Harden' });
+
+    vi.spyOn(executableResolver, 'resolveExecutable').mockImplementation(
+      async (bin) => `/opt/homebrew/bin/${bin}`,
+    );
+
+    const accountManager = AccountManager.createFromDirectory(dir);
+    const codexUnsupportedAcct = await accountManager.add({
+      providerId: 'codex',
+      label: 'Codex Unsupported Isolation',
+      authMode: 'cli-profile-dir',
+      profilePath: path.join(dir, 'codex-prof'),
+    });
+
+    const providerRegistry = ProviderRegistry.createDefault();
+    const roleRegistry = new RoleRegistry();
+    const workflowManager = new WorkflowManager({ storageDir: dir, roleRegistry });
+    const taskRouter = new TaskRouter();
+
+    const childrenByMarker = new Map<
+      string,
+      EventEmitter & { pid: number; stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; kill: () => boolean }
+    >();
+    let nextPid = 60000;
+    const spawnProcess: HeadlessSpawnFn = (_cmd, args) => {
+      const child = new EventEmitter() as EventEmitter & {
+        pid: number;
+        stdin: PassThrough;
+        stdout: PassThrough;
+        stderr: PassThrough;
+        kill: () => boolean;
+      };
+      nextPid += 1;
+      child.pid = nextPid;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+
+      let stdinData = '';
+      child.stdin.on('data', (chunk: Buffer) => {
+        stdinData += chunk.toString('utf8');
+      });
+      child.stdin.on('finish', () => {
+        const marker = stdinData || args.join(' ');
+        if (marker.includes('TASK_MARKER_TIMEOUT')) {
+          childrenByMarker.set('timeout', child);
+          child.stdout.write('{"type":"thread.started","thread_id":"th-timeout"}\n');
+          child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Partial before timeout"}}\n');
+        } else if (marker.includes('TASK_MARKER_CANCEL_1')) {
+          childrenByMarker.set('cancel1', child);
+          child.stdout.write('{"type":"thread.started","thread_id":"th-c1"}\n');
+        } else if (marker.includes('TASK_MARKER_KEEP_2')) {
+          childrenByMarker.set('keep2', child);
+          child.stdout.write('{"type":"thread.started","thread_id":"th-k2"}\n');
+        } else if (marker.includes('TASK_MARKER_FAIL')) {
+          child.stdout.write('{"type":"thread.started","thread_id":"th-fail"}\n');
+          child.stdout.write('{"type":"turn.failed","error":{"message":"Provider failed cleanly"}}\n');
+          child.stdout.end();
+          child.emit('close', 1, null);
+        } else {
+          child.stdout.write('{"type":"thread.started","thread_id":"th-ok"}\n');
+          child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Done ok"}}\n');
+          child.stdout.write('{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}\n');
+          child.stdout.end();
+          child.emit('close', 0, null);
+        }
+      });
+
+      return child as unknown as HeadlessChildProcess;
+    };
+
+    const executionManager = new ExecutionManager({
+      providerRegistry,
+      accountManager,
+      workflowManager,
+      gracePeriodMs: 25,
+      spawnProcess,
+      processOps: {
+        isAlive: () => false,
+        terminateTree: async (pid, sig) => {
+          for (const ch of childrenByMarker.values()) {
+            if (ch.pid === pid) {
+              ch.emit('close', null, sig ?? 'SIGTERM');
+            }
+          }
+        },
+      },
+    });
+
+    const slots: AgentEnvironmentSlot[] = [
+      {
+        id: `${project.id}::codex`,
+        projectId: project.id,
+        providerId: 'codex',
+        displayName: 'Codex CLI',
+        defaultRoleLabel: 'Researcher',
+        workingDirectory: repoDir,
+        terminalId: null,
+        version: '0.175.0',
+        executablePath: '/opt/homebrew/bin/codex',
+        installState: 'installed',
+        authState: 'authenticated',
+        authMethod: 'chatgpt',
+        authCheckedAt: new Date().toISOString(),
+        terminalState: 'not_created',
+        executionState: 'idle',
+        modelVerificationState: 'unverified',
+        readiness: { authRequirement: 'required', launchEligible: true },
+        diagnosticWarning: null,
+        detail: 'Ready',
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const fakeEnvManager = {
+      ensureProjectEnvironments: vi.fn(async () => slots),
+    } as unknown as AgentEnvironmentManager;
+
+    const orchestrator = new OrchestratorService({
+      workflowManager,
+      roleRegistry,
+      taskRouter,
+      projectWorkspaceService: workspaceService,
+      agentEnvironmentManager: fakeEnvManager,
+      providerRegistry,
+      accountManager,
+      dispatcher: executionManager,
+    });
+
+    // 1. Success + Failure metadata persistence (executionRunId + nativeSessionId)
+    const wfMeta = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Metadata Persistence',
+      objective: 'Persist run/session IDs on success and failure',
+      tasks: [
+        makeTask('m-ok', { recommendedProviderId: 'codex' }),
+        makeTask('m-fail', { description: 'TASK_MARKER_FAIL', recommendedProviderId: 'codex' }),
+      ],
+    });
+    await workflowManager.approveWorkflow(wfMeta.id);
+    await orchestrator.startWorkflow(wfMeta.id);
+    const doneMeta = await orchestrator.waitForWorkflowCompletion(wfMeta.id);
+    expect(doneMeta.status).toBe('failed');
+    expect(doneMeta.tasks[0]?.executionRunId).toBeTruthy();
+    expect(doneMeta.tasks[0]?.nativeSessionId).toBe('th-ok');
+    expect(doneMeta.tasks[1]?.executionRunId).toBeTruthy();
+    expect(doneMeta.tasks[1]?.nativeSessionId).toBe('th-fail');
+
+    // 2. Timeout through OrchestratorService + ExecutionManager preserves partial report & metadata
+    vi.useFakeTimers();
+    const wfTimeout = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Headless Timeout',
+      objective: 'Timeout preserves partial report',
+      executionSettings: { defaultTimeoutMs: 10_000 },
+      tasks: [makeTask('t-to', { description: 'TASK_MARKER_TIMEOUT', recommendedProviderId: 'codex' })],
+    });
+    await workflowManager.approveWorkflow(wfTimeout.id);
+    await orchestrator.startWorkflow(wfTimeout.id);
+    await vi.waitFor(() => expect(childrenByMarker.has('timeout')).toBe(true));
+    await vi.advanceTimersByTimeAsync(10_050);
+    const timedOutWf = await orchestrator.waitForWorkflowCompletion(wfTimeout.id);
+    expect(timedOutWf.status).toBe('failed');
+    expect(timedOutWf.tasks[0]?.status).toBe('failed');
+    expect(timedOutWf.tasks[0]?.executionRunId).toBeTruthy();
+    expect(timedOutWf.tasks[0]?.nativeSessionId).toBe('th-timeout');
+    expect(timedOutWf.tasks[0]?.report?.rawOutputExcerpt).toContain('Partial before timeout');
+    vi.useRealTimers();
+
+    // 3. cancelTask() cancels only the targeted running process without harming sibling process
+    const wfSelectiveCancel = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Selective Task Cancel',
+      objective: 'Cancel c1 while k2 completes',
+      executionSettings: { maxConcurrency: 2 },
+      tasks: [
+        makeTask('c1', { description: 'TASK_MARKER_CANCEL_1', recommendedProviderId: 'codex' }),
+        makeTask('k2', { description: 'TASK_MARKER_KEEP_2', recommendedProviderId: 'codex' }),
+      ],
+    });
+    await workflowManager.approveWorkflow(wfSelectiveCancel.id);
+    await orchestrator.startWorkflow(wfSelectiveCancel.id);
+    await vi.waitFor(() =>
+      expect(childrenByMarker.has('cancel1') && childrenByMarker.has('keep2')).toBe(true),
+    );
+
+    await orchestrator.cancelTask(wfSelectiveCancel.id, 'c1', 'Stop only c1');
+    const keep2Child = childrenByMarker.get('keep2')!;
+    keep2Child.stdout.write('{"type":"item.completed","item":{"type":"agent_message","text":"Keep2 done"}}\n');
+    keep2Child.stdout.write('{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":1}}\n');
+    keep2Child.stdout.end();
+    keep2Child.emit('close', 0, null);
+
+    const selectiveDone = await orchestrator.waitForWorkflowCompletion(wfSelectiveCancel.id);
+    expect(selectiveDone.tasks.find((t) => t.id === 'c1')?.status).toBe('cancelled');
+    expect(selectiveDone.tasks.find((t) => t.id === 'k2')?.status).toBe('completed');
+    expect(selectiveDone.tasks.find((t) => t.id === 'k2')?.report?.summary).toBe('Keep2 done');
+
+    // 4. Unsupported explicit assignedAccountId blocks cleanly without spawning
+    const wfUnsupportedAcct = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Unsupported Explicit Account',
+      objective: 'Reject unverified Codex account isolation',
+      tasks: [makeTask('ua-1', { recommendedProviderId: 'codex' })],
+    });
+    // Set explicit assignedAccountId on the task before running
+    await workflowManager.assignTask(wfUnsupportedAcct.id, 'ua-1', {
+      providerId: 'codex',
+      accountId: codexUnsupportedAcct.id,
+      reason: 'User requested specific account',
+    });
+    await workflowManager.approveWorkflow(wfUnsupportedAcct.id);
+    await orchestrator.startWorkflow(wfUnsupportedAcct.id);
+    const uaDone = await orchestrator.waitForWorkflowCompletion(wfUnsupportedAcct.id);
+    expect(uaDone.status).toBe('failed');
+    expect(uaDone.tasks[0]?.status).toBe('blocked');
+    expect(uaDone.tasks[0]?.assignedAccountId).toBe(codexUnsupportedAcct.id);
+  });
 });

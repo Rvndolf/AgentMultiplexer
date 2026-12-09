@@ -936,17 +936,30 @@ export class OrchestratorService {
         return;
       }
 
+      const metadataOpts = {
+        ...(outcome.executionRunId !== undefined ? { executionRunId: outcome.executionRunId } : {}),
+        ...(outcome.nativeSessionId !== undefined ? { nativeSessionId: outcome.nativeSessionId } : {}),
+      };
+
       if (timedOut) {
+        if (outcome.report) {
+          await this.deps.workflowManager.recordTaskReport(workflow.id, task.id, outcome.report);
+        }
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'failed', {
           error: `Task timed out after ${workflow.executionSettings.defaultTimeoutMs}ms`,
           reason: 'Task execution timed out.',
+          ...metadataOpts,
         });
         return;
       }
 
       if (controller.signal.aborted || outcome.status === 'cancelled') {
+        if (outcome.report) {
+          await this.deps.workflowManager.recordTaskReport(workflow.id, task.id, outcome.report);
+        }
         await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'cancelled', {
           reason: outcome.error ?? 'Task cancelled during execution.',
+          ...metadataOpts,
         });
         return;
       }
@@ -957,6 +970,7 @@ export class OrchestratorService {
 
       await this.deps.workflowManager.transitionTaskStatus(workflow.id, task.id, 'evaluating', {
         reason: `Evaluating outcome from ${providerId}.`,
+        ...metadataOpts,
       });
 
       let finalVerdict: TaskOutcomeEvaluation = {
