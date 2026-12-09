@@ -17,6 +17,7 @@ import {
   validateGeneratedPlan,
 } from '../orchestration/orchestrationSchemas';
 import type { ProjectContextManager } from '../orchestration/projectContextManager';
+import type { RoleRegistry } from '../orchestration/roleRegistry';
 import type { PreferencesService } from '../persistence/preferencesService';
 import type { ProjectWorkspaceService } from '../project/projectWorkspaceService';
 import { CoordinatorError, type PlanningProviderSummary } from './coordinatorProvider';
@@ -38,6 +39,7 @@ export interface CoordinatorAgentDependencies {
   agentEnvironmentManager: AgentEnvironmentManager;
   providerRegistry: ProviderRegistry;
   preferencesService: PreferencesService;
+  roleRegistry?: RoleRegistry;
 }
 
 /**
@@ -94,11 +96,14 @@ export class CoordinatorAgentService {
       };
     });
 
+    const availableRoles =
+      this.deps.roleRegistry?.toPlanningRoleSummaries() ?? DEFAULT_PLANNING_ROLES;
+
     const result = await provider.generatePlan({
       objective: trimmedObjective,
       projectContext,
       availableProviders,
-      availableRoles: DEFAULT_PLANNING_ROLES,
+      availableRoles,
       modelId: params.modelId ?? prefs.coordinator?.modelId,
       timeoutMs: prefs.coordinator?.timeoutMs,
     });

@@ -1,0 +1,697 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import type {
+  AgentReport,
+  CoordinatorProviderId,
+  GeneratedPlanPayload,
+  GeneratedPlanTaskInput,
+  OrchestratedTask,
+  ProviderId,
+  TaskEvaluationRecord,
+  TaskExecutionLogEntry,
+  WorkflowEvent,
+  WorkflowEventType,
+  WorkflowExecutionSettings,
+  WorkflowFinalReport,
+  WorkflowRecord,
+  WorkflowStatus,
+  WorkflowTaskStatus,
+} from '@shared/types';
+import { AppLogger } from '../logging/logger';
+import { JsonStorageRepository } from '../persistence/jsonRepository';
+import {
+  agentReportSchema,
+  assertValidTaskTransition,
+  buildDraftWorkflowFromPlan,
+  buildManualDraftWorkflow,
+  generatedPlanSchema,
+  taskEvaluationRecordSchema,
+  taskExecutionLogEntrySchema,
+  validateGeneratedPlan,
+  validateTaskDependencyGraph,
+  workflowFinalReportSchema,
+  workflowRecordSchema,
+} from './orchestrationSchemas';
+import type { RoleRegistry } from './roleRegistry';
+
+const workflowListSchema = z.array(workflowRecordSchema);
+const MAX_WORKFLOW_HISTORY = 2000;
+const MAX_TASK_LOGS = 500;
+
+export const VALID_WORKFLOW_TRANSITIONS: Record<WorkflowStatus, readonly WorkflowStatus[]> = {
+  draft: ['awaiting_approval', 'cancelled'],
+  awaiting_approval: ['running', 'cancelled'],
+  running: ['paused', 'completed', 'failed', 'cancelled'],
+  paused: ['running', 'cancelled'],
+  completed: [],
+  failed: ['running', 'cancelled'],
+  cancelled: [],
+};
+
+export class InvalidWorkflowTransitionError extends Error {
+  constructor(
+    public readonly workflowId: string,
+    public readonly fromStatus: WorkflowStatus,
+    public readonly toStatus: WorkflowStatus,
+  ) {
+    super(`Invalid workflow state transition for "${workflowId}": ${fromStatus} -> ${toStatus}`);
+    this.name = 'InvalidWorkflowTransitionError';
+  }
+}
+
+export interface WorkflowManagerDependencies {
+  storageDir: string;
+  roleRegistry?: RoleRegistry;
+  onWorkflowUpdated?: (workflow: WorkflowRecord) => void;
+}
+
+export interface ApproveWorkflowOptions {
+  allowWriteActions?: boolean;
+  approveWriteTaskIds?: string[];
+  approveAllWriteTasks?: boolean;
+  approvedBy?: string;
+}
+
+/**
+ * Deterministic workflow persistence, lifecycle, and state-transition authority.
+ * Serializes read-modify-write operations per project to prevent concurrent races.
+ */
+export class WorkflowManager {
+  private readonly logger = new AppLogger('orchestration:workflows');
+  private readonly repos = new Map<string, JsonStorageRepository<WorkflowRecord[]>>();
+  private readonly projectLocks = new Map<string, Promise<unknown>>();
+  private readonly workflowProjectIndex = new Map<string, string>();
+
+  constructor(private readonly deps: WorkflowManagerDependencies) {}
+
+  private workflowsDir(): string {
+    return path.join(this.deps.storageDir, 'workflows');
+  }
+
+  private getRepository(projectId: string): JsonStorageRepository<WorkflowRecord[]> {
+    const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const existing = this.repos.get(safeId);
+    if (existing) {
+      return existing;
+    }
+    const filePath = path.join(this.workflowsDir(), `${safeId}.json`);
+    const repo = new JsonStorageRepository<WorkflowRecord[]>(filePath, workflowListSchema, () => []);
+    this.repos.set(safeId, repo);
+    return repo;
+  }
+
+  private withProjectLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.projectLocks.get(projectId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.projectLocks.set(projectId, tail);
+    void tail.finally(() => {
+      if (this.projectLocks.get(projectId) === tail) {
+        this.projectLocks.delete(projectId);
+      }
+    });
+    return next;
+  }
+
+  private cloneWorkflow(record: WorkflowRecord): WorkflowRecord {
+    return structuredClone(record);
+  }
+
+  private appendEvent(
+    workflow: WorkflowRecord,
+    type: WorkflowEventType,
+    message: string,
+    taskId: string | null = null,
+    metadata?: Record<string, unknown>,
+  ): void {
+    const event: WorkflowEvent = {
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      type,
+      taskId,
+      message,
+      ...(metadata ? { metadata } : {}),
+    };
+    workflow.history = [...workflow.history, event].slice(-MAX_WORKFLOW_HISTORY);
+  }
+
+  private assertValidRoles(tasks: ReadonlyArray<Pick<GeneratedPlanTaskInput, 'id' | 'roleId'>>): void {
+    if (!this.deps.roleRegistry) {
+      return;
+    }
+    for (const task of tasks) {
+      if (!this.deps.roleRegistry.has(task.roleId)) {
+        throw new Error(`Task "${task.id}" references unknown role "${task.roleId}".`);
+      }
+    }
+  }
+
+  private async resolveProjectIdForWorkflow(workflowId: string): Promise<string | null> {
+    const indexed = this.workflowProjectIndex.get(workflowId);
+    if (indexed) {
+      return indexed;
+    }
+
+    const entries = await fs.readdir(this.workflowsDir()).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) {
+        continue;
+      }
+      const safeProjectId = entry.slice(0, -'.json'.length);
+      const list = await this.getRepository(safeProjectId).load();
+      for (const wf of list) {
+        this.workflowProjectIndex.set(wf.id, wf.projectId);
+        if (wf.id === workflowId) {
+          return wf.projectId;
+        }
+      }
+    }
+    return null;
+  }
+
+  private async mutateWorkflow<T>(
+    workflowId: string,
+    mutator: (workflow: WorkflowRecord) => T | Promise<T>,
+  ): Promise<{ workflow: WorkflowRecord; result: T }> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+
+    return this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const idx = list.findIndex((w) => w.id === workflowId);
+      if (idx < 0) {
+        throw new Error(`Workflow not found: ${workflowId}`);
+      }
+      const draft = this.cloneWorkflow(list[idx]!);
+      const result = await mutator(draft);
+      draft.updatedAt = new Date().toISOString();
+      const validated = workflowRecordSchema.parse(draft);
+      const nextList = [...list];
+      nextList[idx] = validated;
+      await repo.save(nextList);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return { workflow: cloned, result };
+    });
+  }
+
+  async createFromPlan(params: {
+    projectId: string;
+    objective: string;
+    plan: GeneratedPlanPayload;
+    mode: 'coordinator' | 'manual';
+    coordinatorProviderId: CoordinatorProviderId | null;
+    coordinatorModelId: string | null;
+    executionSettings?: Partial<WorkflowExecutionSettings>;
+  }): Promise<WorkflowRecord> {
+    const validation = validateGeneratedPlan(params.plan);
+    if (!validation.ok) {
+      throw new Error(`Invalid workflow plan: ${validation.errors.join('; ')}`);
+    }
+    this.assertValidRoles(validation.plan.tasks);
+
+    const record = buildDraftWorkflowFromPlan(params);
+    return this.withProjectLock(params.projectId, async () => {
+      const repo = this.getRepository(params.projectId);
+      const current = await repo.load();
+      await repo.save([...current, record]);
+      this.workflowProjectIndex.set(record.id, record.projectId);
+      const cloned = this.cloneWorkflow(record);
+      this.deps.onWorkflowUpdated?.(cloned);
+      this.logger.info('Created persisted workflow draft', {
+        workflowId: record.id,
+        projectId: record.projectId,
+        taskCount: record.tasks.length,
+      });
+      return cloned;
+    });
+  }
+
+  async createManual(params: {
+    projectId: string;
+    title: string;
+    objective: string;
+    summary?: string;
+    tasks: GeneratedPlanTaskInput[];
+    risks?: string[];
+    executionSettings?: Partial<WorkflowExecutionSettings>;
+  }): Promise<WorkflowRecord> {
+    this.assertValidRoles(params.tasks);
+    const record = buildManualDraftWorkflow(params);
+    return this.withProjectLock(params.projectId, async () => {
+      const repo = this.getRepository(params.projectId);
+      const current = await repo.load();
+      await repo.save([...current, record]);
+      this.workflowProjectIndex.set(record.id, record.projectId);
+      const cloned = this.cloneWorkflow(record);
+      this.deps.onWorkflowUpdated?.(cloned);
+      return cloned;
+    });
+  }
+
+  async listByProject(projectId: string): Promise<WorkflowRecord[]> {
+    const list = await this.getRepository(projectId).load();
+    for (const wf of list) {
+      this.workflowProjectIndex.set(wf.id, wf.projectId);
+    }
+    return list.map((wf) => this.cloneWorkflow(wf));
+  }
+
+  async get(projectId: string, workflowId: string): Promise<WorkflowRecord | null> {
+    const list = await this.getRepository(projectId).load();
+    const found = list.find((w) => w.id === workflowId) ?? null;
+    if (found) {
+      this.workflowProjectIndex.set(found.id, found.projectId);
+      return this.cloneWorkflow(found);
+    }
+    return null;
+  }
+
+  async getById(workflowId: string): Promise<WorkflowRecord | null> {
+    const projectId = await this.resolveProjectIdForWorkflow(workflowId);
+    if (!projectId) {
+      return null;
+    }
+    return this.get(projectId, workflowId);
+  }
+
+  async getOrThrow(workflowId: string): Promise<WorkflowRecord> {
+    const wf = await this.getById(workflowId);
+    if (!wf) {
+      throw new Error(`Workflow not found: ${workflowId}`);
+    }
+    return wf;
+  }
+
+  async updateDraftPlan(
+    workflowId: string,
+    updates: {
+      title?: string;
+      planSummary?: string | null;
+      tasks?: GeneratedPlanTaskInput[];
+      risks?: string[];
+      executionSettings?: Partial<WorkflowExecutionSettings>;
+    },
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      if (wf.status !== 'draft' && wf.status !== 'awaiting_approval') {
+        throw new Error(`Cannot edit workflow plan while status is "${wf.status}".`);
+      }
+
+      if (updates.tasks) {
+        const candidatePlan = generatedPlanSchema.parse({
+          title: updates.title ?? wf.title,
+          summary: updates.planSummary ?? wf.planSummary ?? wf.objective,
+          tasks: updates.tasks,
+          risks: updates.risks ?? wf.risks,
+        });
+        const dag = validateTaskDependencyGraph(candidatePlan.tasks);
+        if (!dag.valid) {
+          throw new Error(`Updated plan failed DAG validation: ${dag.errors.join('; ')}`);
+        }
+        this.assertValidRoles(candidatePlan.tasks);
+
+        const settings: WorkflowExecutionSettings = {
+          ...wf.executionSettings,
+          ...updates.executionSettings,
+          maxConcurrentWriteTasks: 1,
+        };
+        const now = new Date().toISOString();
+        wf.title = candidatePlan.title;
+        wf.planSummary = candidatePlan.summary;
+        wf.risks = [...candidatePlan.risks];
+        wf.executionSettings = settings;
+        wf.tasks = candidatePlan.tasks.map((t) => ({
+          id: t.id,
+          workflowId: wf.id,
+          projectId: wf.projectId,
+          title: t.title,
+          description: t.description,
+          roleId: t.roleId,
+          priority: t.priority,
+          status: 'pending',
+          dependencies: [...t.dependencies],
+          acceptanceCriteria: [...t.acceptanceCriteria],
+          requiresApproval: t.writeAccessRequired,
+          writeAccessRequired: t.writeAccessRequired,
+          assignedProviderId: t.recommendedProviderId ?? null,
+          assignedAccountId: null,
+          assignmentReason: t.recommendedProviderId ? 'Configured in workflow plan' : null,
+          executionRunId: null,
+          associatedTerminalId: null,
+          nativeSessionId: null,
+          retryCount: 0,
+          maxRetries: settings.defaultMaxRetries,
+          revisionFeedback: null,
+          report: null,
+          evaluation: null,
+          error: null,
+          logs: [],
+          createdAt: now,
+          startedAt: null,
+          completedAt: null,
+        }));
+      } else {
+        if (updates.title !== undefined) wf.title = updates.title.trim();
+        if (updates.planSummary !== undefined) wf.planSummary = updates.planSummary;
+        if (updates.risks !== undefined) wf.risks = [...updates.risks];
+        if (updates.executionSettings) {
+          wf.executionSettings = {
+            ...wf.executionSettings,
+            ...updates.executionSettings,
+            maxConcurrentWriteTasks: 1,
+          };
+        }
+      }
+
+      this.appendEvent(wf, 'plan_validated', 'Workflow draft plan updated and re-validated.');
+    });
+    return workflow;
+  }
+
+  async approveWorkflow(
+    workflowId: string,
+    options: ApproveWorkflowOptions = {},
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      if (wf.status !== 'draft' && wf.status !== 'awaiting_approval') {
+        throw new Error(`Cannot approve workflow in status "${wf.status}".`);
+      }
+
+      const now = new Date().toISOString();
+      wf.approvedAt = now;
+      if (wf.status === 'draft') {
+        wf.status = 'awaiting_approval';
+      }
+
+      if (options.allowWriteActions === true) {
+        wf.executionSettings = {
+          ...wf.executionSettings,
+          allowWriteActions: true,
+          maxConcurrentWriteTasks: 1,
+        };
+      }
+
+      const explicitWriteIds = new Set(options.approveWriteTaskIds ?? []);
+      const approveAllWrites =
+        options.approveAllWriteTasks === true && options.allowWriteActions === true;
+
+      for (const task of wf.tasks) {
+        if (!task.writeAccessRequired) {
+          task.requiresApproval = false;
+          continue;
+        }
+        if (approveAllWrites || explicitWriteIds.has(task.id)) {
+          task.requiresApproval = false;
+        }
+      }
+
+      this.appendEvent(
+        wf,
+        'workflow_approved',
+        `Workflow approved${options.approvedBy ? ` by ${options.approvedBy}` : ''}${
+          options.allowWriteActions ? ' (write actions permitted)' : ' (read-only / per-task write approval)'
+        }.`,
+      );
+    });
+    return workflow;
+  }
+
+  async approveTask(workflowId: string, taskId: string): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+
+      task.requiresApproval = false;
+      if (task.writeAccessRequired) {
+        wf.executionSettings = {
+          ...wf.executionSettings,
+          allowWriteActions: true,
+          maxConcurrentWriteTasks: 1,
+        };
+      }
+
+      const depsCompleted = task.dependencies.every((depId) => {
+        const dep = wf.tasks.find((t) => t.id === depId);
+        return dep?.status === 'completed';
+      });
+
+      if (task.status === 'awaiting_approval') {
+        const nextStatus: WorkflowTaskStatus = depsCompleted ? 'ready' : 'pending';
+        assertValidTaskTransition(task.id, task.status, nextStatus);
+        task.status = nextStatus;
+        this.appendEvent(
+          wf,
+          'task_transition',
+          `Task "${task.title}" approved and moved to ${nextStatus}.`,
+          task.id,
+          { from: 'awaiting_approval', to: nextStatus },
+        );
+      } else {
+        this.appendEvent(
+          wf,
+          'workflow_approved',
+          `Task "${task.title}" write access pre-approved (current status: ${task.status}).`,
+          task.id,
+        );
+      }
+    });
+    return workflow;
+  }
+
+  async transitionWorkflowStatus(
+    workflowId: string,
+    toStatus: WorkflowStatus,
+    message: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const allowed = VALID_WORKFLOW_TRANSITIONS[wf.status];
+      if (!allowed.includes(toStatus)) {
+        throw new InvalidWorkflowTransitionError(wf.id, wf.status, toStatus);
+      }
+
+      const fromStatus = wf.status;
+      wf.status = toStatus;
+      if (toStatus === 'completed' || toStatus === 'failed' || toStatus === 'cancelled') {
+        wf.completedAt = new Date().toISOString();
+      }
+
+      const eventTypeMap: Partial<Record<WorkflowStatus, WorkflowEventType>> = {
+        running: fromStatus === 'paused' ? 'workflow_resumed' : 'workflow_started',
+        paused: 'workflow_paused',
+        completed: 'workflow_completed',
+        failed: 'workflow_failed',
+        cancelled: 'workflow_cancelled',
+      };
+      const eventType = eventTypeMap[toStatus] ?? 'task_transition';
+      this.appendEvent(wf, eventType, message, null, metadata);
+    });
+    return workflow;
+  }
+
+  async transitionTaskStatus(
+    workflowId: string,
+    taskId: string,
+    toStatus: WorkflowTaskStatus,
+    options?: {
+      reason?: string;
+      error?: string | null;
+      revisionFeedback?: string | null;
+      executionRunId?: string | null;
+      associatedTerminalId?: string | null;
+      nativeSessionId?: string | null;
+    },
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+
+      assertValidTaskTransition(task.id, task.status, toStatus);
+
+      if (toStatus === 'ready' || toStatus === 'assigned' || toStatus === 'running') {
+        const incompleteDeps = task.dependencies.filter((depId) => {
+          const dep = wf.tasks.find((t) => t.id === depId);
+          return dep?.status !== 'completed';
+        });
+        if (incompleteDeps.length > 0) {
+          throw new Error(
+            `Cannot transition task "${task.id}" to "${toStatus}" while dependencies remain incomplete: ${incompleteDeps.join(', ')}`,
+          );
+        }
+      }
+
+      if (
+        (toStatus === 'assigned' || toStatus === 'running') &&
+        task.writeAccessRequired &&
+        task.requiresApproval
+      ) {
+        throw new Error(
+          `Cannot execute write-capable task "${task.id}" before explicit approval is granted.`,
+        );
+      }
+
+      const fromStatus = task.status;
+      task.status = toStatus;
+      const now = new Date().toISOString();
+      if (toStatus === 'running' && !task.startedAt) {
+        task.startedAt = now;
+      }
+      if (toStatus === 'completed' || toStatus === 'failed' || toStatus === 'cancelled') {
+        task.completedAt = now;
+      }
+      if (options?.error !== undefined) {
+        task.error = options.error;
+      }
+      if (options?.revisionFeedback !== undefined) {
+        task.revisionFeedback = options.revisionFeedback;
+      }
+      if (options?.executionRunId !== undefined) {
+        task.executionRunId = options.executionRunId;
+      }
+      if (options?.associatedTerminalId !== undefined) {
+        task.associatedTerminalId = options.associatedTerminalId;
+      }
+      if (options?.nativeSessionId !== undefined) {
+        task.nativeSessionId = options.nativeSessionId;
+      }
+
+      this.appendEvent(
+        wf,
+        'task_transition',
+        options?.reason ?? `Task "${task.title}" moved from ${fromStatus} to ${toStatus}.`,
+        task.id,
+        { from: fromStatus, to: toStatus },
+      );
+    });
+    return workflow;
+  }
+
+  async assignTask(
+    workflowId: string,
+    taskId: string,
+    assignment: {
+      providerId: ProviderId;
+      accountId: string | null;
+      reason: string;
+    },
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      task.assignedProviderId = assignment.providerId;
+      task.assignedAccountId = assignment.accountId;
+      task.assignmentReason = assignment.reason;
+      this.appendEvent(
+        wf,
+        'task_assigned',
+        `Assigned task "${task.title}" to ${assignment.providerId}: ${assignment.reason}`,
+        task.id,
+        { providerId: assignment.providerId, accountId: assignment.accountId },
+      );
+    });
+    return workflow;
+  }
+
+  async appendTaskLog(
+    workflowId: string,
+    taskId: string,
+    entry: TaskExecutionLogEntry,
+  ): Promise<WorkflowRecord> {
+    const validated = taskExecutionLogEntrySchema.parse(entry);
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      task.logs = [...task.logs, validated].slice(-MAX_TASK_LOGS);
+    });
+    return workflow;
+  }
+
+  async recordTaskReport(
+    workflowId: string,
+    taskId: string,
+    report: AgentReport,
+  ): Promise<WorkflowRecord> {
+    const validated = agentReportSchema.parse(report) as AgentReport;
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      task.report = validated;
+    });
+    return workflow;
+  }
+
+  async recordTaskEvaluation(
+    workflowId: string,
+    taskId: string,
+    evaluation: TaskEvaluationRecord,
+  ): Promise<WorkflowRecord> {
+    const validated = taskEvaluationRecordSchema.parse(evaluation) as TaskEvaluationRecord;
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      task.evaluation = validated;
+    });
+    return workflow;
+  }
+
+  async incrementTaskRetry(
+    workflowId: string,
+    taskId: string,
+    reason: string,
+  ): Promise<WorkflowRecord> {
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      const task = wf.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Task "${taskId}" not found in workflow "${workflowId}".`);
+      }
+      if (task.retryCount >= task.maxRetries) {
+        throw new Error(
+          `Task "${task.id}" has exhausted its retry budget (${task.retryCount}/${task.maxRetries}).`,
+        );
+      }
+      task.retryCount += 1;
+      task.error = null;
+      this.appendEvent(
+        wf,
+        'task_retry',
+        `Scheduled retry ${task.retryCount}/${task.maxRetries} for "${task.title}": ${reason}`,
+        task.id,
+        { retryCount: task.retryCount, maxRetries: task.maxRetries },
+      );
+    });
+    return workflow;
+  }
+
+  async setFinalReport(
+    workflowId: string,
+    report: WorkflowFinalReport,
+  ): Promise<WorkflowRecord> {
+    const validated = workflowFinalReportSchema.parse(report) as WorkflowFinalReport;
+    const { workflow } = await this.mutateWorkflow(workflowId, (wf) => {
+      wf.finalReport = validated;
+    });
+    return workflow;
+  }
+}
