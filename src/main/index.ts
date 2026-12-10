@@ -1,5 +1,9 @@
 import { app, BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
+import {
+  createOrchestrationRuntime,
+  type OrchestrationRuntime,
+} from './bootstrap/createOrchestrationRuntime';
 import { registerIpcHandlers } from './ipc/registerHandlers';
 import { getPlatformInfo } from './platform/platformInfo';
 import { AccountManager } from './services/agent/accountManager';
@@ -9,7 +13,7 @@ import { ProviderRegistry } from './services/agent/providerRegistry';
 import { AgentActivityService } from './services/activity/agentActivityService';
 import { ChatSessionService } from './services/chat/chatSessionService';
 import { ShutdownManager } from './services/lifecycle/shutdownManager';
-import { rootLogger } from './services/logging/logger';
+import { rootLogger, scrubSensitiveStrings } from './services/logging/logger';
 import { PreferencesService } from './services/persistence/preferencesService';
 import { ProjectFileService } from './services/project/projectFileService';
 import { ProjectGitService } from './services/project/projectGitService';
@@ -25,10 +29,16 @@ let terminalManager: TerminalManager | null = null;
 let projectWatcherService: ProjectWatcherService | null = null;
 let agentEnvironmentManager: AgentEnvironmentManager | null = null;
 let agentActivityService: AgentActivityService | null = null;
+let orchestrationRuntime: OrchestrationRuntime | null = null;
 
 const shutdownManager = new ShutdownManager({
   stopWatchers: () => {
     projectWatcherService?.stop();
+  },
+  disposeOrchestrationAsync: async () => {
+    if (orchestrationRuntime) {
+      await orchestrationRuntime.disposeAsync(1500);
+    }
   },
   disposeTerminalsAsync: async () => {
     if (terminalManager) {
@@ -138,6 +148,24 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  try {
+    orchestrationRuntime = createOrchestrationRuntime({
+      storageDir: userDataPath,
+      preferencesService,
+      accountManager,
+      providerRegistry,
+      agentEnvironmentManager,
+      projectWorkspaceService,
+      projectFileService,
+      projectGitService,
+      agentActivityService,
+    });
+  } catch (error) {
+    logger.warn('Orchestration runtime creation failed; continuing window startup', {
+      error: scrubSensitiveStrings(error instanceof Error ? error.message : String(error)),
+    });
+  }
+
   registerIpcHandlers({
     preferencesService,
     terminalManager,
@@ -151,8 +179,24 @@ async function bootstrap(): Promise<void> {
     agentEnvironmentManager,
     agentActivityService,
     chatSessionService,
+    onProjectRemoved: async (projectId) => {
+      await orchestrationRuntime?.orchestratorService.cancelProjectWorkflows(
+        projectId,
+        'Project removed from workspace.',
+      );
+    },
     getMainWindow: () => mainWindow,
   });
+
+  if (orchestrationRuntime) {
+    try {
+      await orchestrationRuntime.initialize();
+    } catch (error) {
+      logger.warn('Orchestration initialization failed; continuing window startup', {
+        error: scrubSensitiveStrings(error instanceof Error ? error.message : String(error)),
+      });
+    }
+  }
 
   mainWindow = createMainWindow();
   mainWindow.on('closed', () => {

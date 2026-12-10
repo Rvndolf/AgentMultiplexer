@@ -41,6 +41,7 @@ export interface IpcDependencies {
   agentEnvironmentManager: AgentEnvironmentManager;
   agentActivityService: AgentActivityService;
   chatSessionService: ChatSessionService;
+  onProjectRemoved?: (projectId: string) => void | Promise<void>;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -134,9 +135,10 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     onProjectActivated: (project) => {
       void deps.agentEnvironmentManager.ensureProjectEnvironments(project);
     },
-    onProjectRemoved: (projectId) => {
+    onProjectRemoved: async (projectId) => {
       deps.agentEnvironmentManager.releaseProject(projectId);
       deps.agentActivityService.clearProject(projectId);
+      await deps.onProjectRemoved?.(projectId);
     },
   });
   registerAgentHandlers({

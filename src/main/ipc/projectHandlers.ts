@@ -88,7 +88,7 @@ export interface ProjectIpcDependencies {
   projectGitService: ProjectGitService;
   projectWatcherService: ProjectWatcherService;
   onProjectActivated?: (project: ProjectMetadata) => void;
-  onProjectRemoved?: (projectId: string) => void;
+  onProjectRemoved?: (projectId: string) => void | Promise<void>;
 }
 
 export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
@@ -117,7 +117,7 @@ export function registerProjectHandlers(deps: ProjectIpcDependencies): void {
       projectIdSchema,
       { projectId: rawProjectId },
       async ({ projectId }) => {
-        deps.onProjectRemoved?.(projectId);
+        await deps.onProjectRemoved?.(projectId);
         await projectWorkspaceService.remove(projectId);
         const state = await projectWorkspaceService.list();
         if (state.activeProjectId) {
