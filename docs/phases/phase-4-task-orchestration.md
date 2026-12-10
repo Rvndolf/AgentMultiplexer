@@ -1,6 +1,6 @@
 # Phase 4 — Central Orchestration, Coordinator & Deterministic Task Execution
 
-**Status**: `IN PROGRESS (Milestones 1–4 Complete on feat/phase-4-orchestration)`
+**Status**: `COMPLETE (Milestones 1–5 Complete & Audited on feat/phase-4-orchestration)`
 
 ---
 
@@ -45,7 +45,7 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
   - **Startup recovery diagnostics & reporting**: `RecoveryService.reconcileOnStartup()` populates `StartupRecoverySummary.skippedCorruptFiles` and `warnings` for unreadable project files without leaking secrets or file contents, and marks `resumed: true` only when `resumeRecoveredWorkflow()` returns a `running` workflow.
   - **Evaluation & path containment polish**: `ResultEvaluator` rejects coordinator `approved` verdicts that omit any required `custom` criterion, ensures optional-only `structuredCriteria` never bypass plain-string checks, and resolves deleted/nested nonexistent paths via existing ancestor `fs.realpath()` before checking project-root containment.
 
-## 3. Milestone 5.1 — Main-Process Bootstrap & Lifecycle Integration (`Implemented — Awaiting Independent Audit`)
+## 3. Milestone 5.1 — Main-Process Bootstrap & Lifecycle Integration (`Complete & Audited`)
 - **Composition Root (`src/main/bootstrap/createOrchestrationRuntime.ts`)**:
   - Composes all Phase 4 services in deterministic dependency order (`CredentialVaultService`, `CoordinatorUsageService`, `RoleRegistry`, `OrchestrationEventBridge`, `WorkflowManager`, `CoordinatorProviderRegistry` + `AnthropicCoordinator`, `ProjectContextManager`, `CoordinatorAgentService`, `TaskRouter`, `ExecutionManager`, `ResultEvaluator`, `OrchestratorService`, and `RecoveryService`), with optional dependency overrides for testing and idempotent single-flight `initialize()` and `disposeAsync()`.
 - **Startup Sequence & Recovery (`src/main/index.ts`)**:
@@ -63,7 +63,7 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
   - Legacy Phase 1 `TASK_*` IPC constants remain untouched until Milestone 5.2 adds dedicated `COORDINATOR_*` and `ORCHESTRATION_*` namespaces.
   - Live Electron `safeStorage` async encryption runtime behavior will be verified in Milestone 5.6 Electron integration tests.
 
-## 4. Milestone 5.1.1 — Lifecycle, Activity & Security Hardening (`Implemented — Awaiting Independent Audit`)
+## 4. Milestone 5.1.1 — Lifecycle, Activity & Security Hardening (`Complete & Audited`)
 - **M5.1-01 (Headless Activity Identity & Cleanup)**: `OrchestrationEventBridge.syncActivity()` keys headless task entries by `<projectId>::<providerId>::<workflowId>::<taskId>`, tracks bridge-owned keys per workflow, and removes them cleanly on task completion/failure/cancellation, workflow settlement, and `dispose()` without touching interactive PTY entries.
 - **M5.1-02 (Shutdown Grace & Bounded Persistence Drain)**: `OrchestratorService.beginShutdown({ abortControllers: false })` stops new scheduling/dispatch before `ExecutionManager.disposeAllAsync(graceMs)` terminates child processes with the caller's exact `graceMs`. `createOrchestrationRuntime.disposeAsync()` then drains `ExecutionManager.drainPendingPersistence()` and `WorkflowManager.drainPendingWrites()` within a bounded deadline and reports `{ persistenceDrained, timedOut, pendingPersistenceCount }` honestly.
 - **M5.1-03 (Runtime Initialization Lifecycle)**: `createOrchestrationRuntime` tracks explicit states (`idle | initializing | ready | disposing | disposed`), clears `initializePromise` on transient `roleRegistry.load()`/`preferencesService.get()` failure so startup can retry, and aborts before `RecoveryService.reconcileOnStartup()` if `disposeAsync()` begins mid-initialization.
@@ -71,7 +71,7 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
 - **M5.1-05 (Deep Snapshot Scrubbing)**: `OrchestrationEventBridge` recursively scrubs every string in outbound workflow snapshots (including `reportHistory`, `evaluationHistory`, `criteriaResults[].evidence`, `missingEvidence`, `commandsExecuted`, and `risks`) without mutating persisted records.
 - **M5.1-06 (Project Removal Cancellation Races)**: `OrchestratorService.cancelProjectWorkflows()` guards concurrent `startWorkflow()`/`resumeWorkflow()` via `cancellingProjects`, cancels all non-terminal workflows (`draft`, `awaiting_approval`, `running`, `paused`) across two passes without affecting terminal or other projects' workflows, and rethrows on cancellation failure so `PROJECT_REMOVE` does not delete an active project.
 
-## 5. Remaining Scope (Milestones 5.2–5.6)
+## 5. Milestones 5.1.2–5.6 — Application Integration, UI & E2E Hardening (`Complete & Audited`)
 - **Milestone 5.1.2 (Targeted Audit Hardening)**: Fail-closed `scrubStringsDeep()` in `OrchestrationEventBridge` (truncating depth > 12 to `[TRUNCATED_DEPTH]`, `WeakMap` + active-ancestor `WeakSet` for shared/cyclic references, explicit `Date`/`URL`/`Error`/`Map`/`Set` cloning, `[UNSUPPORTED_OBJECT]` fallback); single-flight `cancelProjectWorkflows()` with pre-mutation cancellation guards and in-memory active run cleanup even when `listByProject()` fails; observable scrubbed warnings and `failedCount` tracking for `ExecutionManager` persistence failures.
 - **Milestone 5.2 (IPC & Preload Contracts)**: Added `COORDINATOR_*` and `ORCHESTRATION_*` IPC channels, strict Zod payload validation with domain error mapping and secret scrubbing (`validation.ts`), main-process project-ownership checks (`assertWorkflowOwnership`), `WorkflowManager.discardDraftWorkflow()`, `OrchestratorService.previewWorkflowRouting()`, `ChatSessionService.appendWorkflowReference()` (`workflowId` pointer only), preload bridge (`src/preload/api.ts`), and `desktopClient` wrappers (`src/renderer/src/services/desktopClient.ts`), keeping legacy `TASK_*` stubs untouched.
 - **Milestone 5.3 (Coordinator Settings & Credential UI)**: Added `useCoordinatorStore` (metadata-only, zero credential retention), `CoordinatorSettingsSection` (masked BYOK input cleared immediately on submit, `encrypted_disk` vs `session_memory` with OS-encryption warning, explicit `Test Connection`, `Remove Saved Key`, and honest usage/cost breakdown), and Coordinator & Orchestration Defaults in `SettingsView` (including `autoResumeWorkflows` defaulting to `false` and `maxConcurrentWriteTasks` locked at `1`).
