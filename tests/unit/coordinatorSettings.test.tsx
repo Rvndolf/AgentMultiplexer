@@ -207,6 +207,7 @@ describe('Phase 4 Milestone 5.3 — Coordinator Settings & Credential UI', () =>
 
     const input = screen.getByLabelText('Anthropic API Key') as HTMLInputElement;
     expect(input.type).toBe('password');
+    expect(input.autocomplete).toBe('off');
     fireEvent.change(input, { target: { value: secret } });
     fireEvent.click(screen.getByRole('button', { name: 'Save API Key' }));
 

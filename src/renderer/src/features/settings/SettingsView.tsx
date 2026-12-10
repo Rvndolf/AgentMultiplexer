@@ -370,6 +370,7 @@ export function SettingsView({
             <input
               id="coordinatorModelId"
               type="text"
+              maxLength={128}
               value={form.coordinatorModelId}
               onChange={(event) =>
                 setForm({ ...form, coordinatorModelId: event.target.value })
