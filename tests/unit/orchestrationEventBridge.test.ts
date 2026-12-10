@@ -629,14 +629,25 @@ describe('OrchestrationEventBridge', () => {
     expect(Array.from(secretMap.values())[0]).toContain(mapSecret);
     expect(Array.from(secretSet.values())[0]).toContain(setSecret);
 
-    // 7. Unknown class instance fails closed
+    // 7. Date cloning, numeric token preservation, and unknown class instance failing closed
+    const originalDate = new Date('2026-01-01T00:00:00.000Z');
     class CustomBox {
       constructor(public readonly secret: string) {}
     }
     const custom = new CustomBox(customSecret);
-    const scrubbedCustom = scrubStringsDeep({ custom });
+    const scrubbedCustom = scrubStringsDeep({
+      custom,
+      createdAt: originalDate,
+      inputTokens: 1234,
+      outputTokens: 567,
+    });
     expect(JSON.stringify(scrubbedCustom)).not.toContain(customSecret);
     expect(scrubbedCustom.custom as unknown).toBe('[UNSUPPORTED_OBJECT]');
+    expect(scrubbedCustom.createdAt).toBeInstanceOf(Date);
+    expect(scrubbedCustom.createdAt).not.toBe(originalDate);
+    expect(scrubbedCustom.createdAt.toISOString()).toBe(originalDate.toISOString());
+    expect(scrubbedCustom.inputTokens).toBe(1234);
+    expect(scrubbedCustom.outputTokens).toBe(567);
 
     // 8. End-to-end emission via RecoverySummary / WorkflowUpdated contains none of the secrets
     const bridge = new OrchestrationEventBridge({ workflowThrottleMs: 0 });

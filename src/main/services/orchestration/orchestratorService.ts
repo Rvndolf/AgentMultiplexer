@@ -674,8 +674,14 @@ export class OrchestratorService {
       );
     }
 
-    this.activeWorkflowProjects.set(res.workflow.id, res.workflow.projectId);
-    await this.scheduleWorkflow(workflowId);
+    if (
+      !this.shuttingDown &&
+      !this.cancellingWorkflows.has(workflowId) &&
+      !this.isProjectCancelling(res.workflow.projectId)
+    ) {
+      this.activeWorkflowProjects.set(res.workflow.id, res.workflow.projectId);
+      await this.scheduleWorkflow(workflowId);
+    }
     return this.deps.workflowManager.getOrThrow(workflowId);
   }
 
