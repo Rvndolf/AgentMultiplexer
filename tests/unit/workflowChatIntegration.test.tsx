@@ -261,7 +261,7 @@ describe('Phase 4 Milestone 5.4 — Chatbox Workflow Creation & Approval UI', ()
     const onApproveWorkflow = vi.fn(async () => {});
     const onDiscardDraft = vi.fn(async () => {});
 
-    render(
+    const { rerender } = render(
       <ChatWorkspacePanel
         project={project}
         thread={thread}
@@ -318,5 +318,38 @@ describe('Phase 4 Milestone 5.4 — Chatbox Workflow Creation & Approval UI', ()
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard Draft' }));
     expect(onDiscardDraft).toHaveBeenCalledWith(wf.id);
+
+    // Switching to a different workflow.id resets the write-task checkbox to unchecked
+    const wf2 = makeWorkflow(project.id);
+    const thread2: ChatThread = {
+      ...thread,
+      messages: [{ ...thread.messages[0]!, workflowId: wf2.id }],
+    };
+    rerender(
+      <ChatWorkspacePanel
+        project={project}
+        thread={thread2}
+        environments={[]}
+        isLoading={false}
+        isSubmitting={false}
+        error={null}
+        onClearError={() => {}}
+        onSubmitPrompt={async () => true}
+        onClearThread={async () => {}}
+        onOpenDevTerminals={() => {}}
+        workflowsById={{ [wf2.id]: wf2 }}
+        routingPreviewByWorkflowId={{}}
+        coordinatorConfigured={true}
+        onGenerateDraft={async () => true}
+        onCreateManualDraft={async () => true}
+        onPreviewRouting={onPreviewRouting}
+        onApproveWorkflow={onApproveWorkflow}
+        onDiscardDraft={onDiscardDraft}
+      />,
+    );
+    const writeCheckbox2 = screen.getByLabelText(
+      /Approve write access for/i,
+    ) as HTMLInputElement;
+    expect(writeCheckbox2.checked).toBe(false);
   });
 });

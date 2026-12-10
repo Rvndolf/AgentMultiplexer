@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import type {
   AgentRoleDefinition,
@@ -50,6 +50,7 @@ export function ManualWorkflowModal({
   onClose,
   onSubmit,
 }: ManualWorkflowModalProps) {
+  const nextTaskNumRef = useRef(2);
   const [title, setTitle] = useState('');
   const [objective, setObjective] = useState('');
   const [summary, setSummary] = useState('');
@@ -71,7 +72,9 @@ export function ManualWorkflowModal({
         ];
 
   const handleAddTask = () => {
-    setTasks((prev) => [...prev, makeEmptyTask(prev.length + 1)]);
+    const num = nextTaskNumRef.current;
+    nextTaskNumRef.current += 1;
+    setTasks((prev) => [...prev, makeEmptyTask(num)]);
   };
 
   const handleRemoveTask = (index: number) => {
@@ -123,6 +126,7 @@ export function ManualWorkflowModal({
       setTitle('');
       setObjective('');
       setSummary('');
+      nextTaskNumRef.current = 2;
       setTasks([makeEmptyTask(1)]);
       onClose();
     }
