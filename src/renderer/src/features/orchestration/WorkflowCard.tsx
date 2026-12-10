@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Eye,
+  FileCode2,
   Pause,
   Play,
   Route,
@@ -36,6 +37,7 @@ export interface WorkflowCardProps {
   onCancelWorkflow: () => Promise<void> | void;
   onApproveTask: (taskId: string) => Promise<void> | void;
   onInspectTask?: (taskId: string) => void;
+  onOpenFile?: (relativePath: string) => void;
 }
 
 function workflowStatusBadgeClass(status: WorkflowStatus): string {
@@ -92,6 +94,7 @@ export function WorkflowCard({
   onCancelWorkflow,
   onApproveTask,
   onInspectTask,
+  onOpenFile,
 }: WorkflowCardProps) {
   // Explicit per-task write approvals MUST always initialize unchecked.
   const [selectedWriteTaskIds, setSelectedWriteTaskIds] = useState<Record<string, boolean>>({});
@@ -294,10 +297,57 @@ export function WorkflowCard({
 
       {workflow.finalReport && (
         <div className="mt-2.5 rounded border border-white/[0.08] bg-[#11141b] p-2.5 text-[11px]">
-          <div className="font-semibold text-zinc-200">
-            Final Report ({workflow.finalReport.outcome})
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-zinc-200">
+              Final Report ({workflow.finalReport.outcome})
+            </span>
+            <span className="font-mono text-[10px] text-zinc-400">
+              {workflow.finalReport.completedTaskIds.length} completed ·{' '}
+              {workflow.finalReport.failedTaskIds.length} failed ·{' '}
+              {workflow.finalReport.blockedTaskIds.length} blocked
+            </span>
           </div>
           <p className="mt-1 text-zinc-400">{workflow.finalReport.summary}</p>
+          {workflow.finalReport.providersUsed.length > 0 && (
+            <div className="mt-1 text-[10px] text-zinc-500">
+              Providers: {workflow.finalReport.providersUsed.join(', ')}
+            </div>
+          )}
+          <div className="mt-1.5">
+            {workflow.finalReport.filesModified.length === 0 ? (
+              <span className="text-[10px] text-zinc-500">No files modified.</span>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {workflow.finalReport.filesModified.map((filePath) =>
+                  onOpenFile ? (
+                    <button
+                      key={filePath}
+                      type="button"
+                      onClick={() => onOpenFile(filePath)}
+                      className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20"
+                    >
+                      <FileCode2 className="h-3 w-3" />
+                      {filePath}
+                    </button>
+                  ) : (
+                    <span
+                      key={filePath}
+                      className="rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                    >
+                      {filePath}
+                    </span>
+                  ),
+                )}
+              </div>
+            )}
+          </div>
+          {workflow.finalReport.remainingIssues.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[10px] text-amber-300">
+              {workflow.finalReport.remainingIssues.map((issue, idx) => (
+                <li key={idx}>{issue}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 

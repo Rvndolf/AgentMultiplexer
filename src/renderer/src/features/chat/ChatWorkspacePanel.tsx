@@ -77,6 +77,7 @@ interface ChatWorkspacePanelProps {
   onCancelWorkflow?: (workflowId: string) => Promise<void>;
   onApproveTask?: (workflowId: string, taskId: string) => Promise<void>;
   onInspectTask?: (workflowId: string, taskId: string) => void;
+  onOpenFile?: (relativePath: string) => void;
 }
 
 function messageStatusBadge(status: ChatMessage['status']): {
@@ -153,6 +154,7 @@ export function ChatWorkspacePanel({
   onCancelWorkflow,
   onApproveTask,
   onInspectTask,
+  onOpenFile,
 }: ChatWorkspacePanelProps) {
   const [prompt, setPrompt] = useState('');
   const [targetProviderId, setTargetProviderId] = useState<string>('');
@@ -492,6 +494,7 @@ export function ChatWorkspacePanel({
                                   ? (taskId) => onInspectTask(msg.workflowId!, taskId)
                                   : undefined
                               }
+                              onOpenFile={onOpenFile}
                             />
                           ) : (
                             <div className="mt-2 rounded border border-white/[0.06] bg-[#0b0d10] px-2.5 py-1.5 text-[11px] text-zinc-500">

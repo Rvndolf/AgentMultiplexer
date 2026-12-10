@@ -1,11 +1,11 @@
 import { useEffect, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { ChevronDown, GripHorizontal } from 'lucide-react';
 import { NAV_SECTIONS } from '@shared/constants/ipc';
-import { PhasePlaceholder } from './components/PhasePlaceholder';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AgentsWorkspaceView } from './features/agents/AgentsWorkspaceView';
 import { OverviewView } from './features/dashboard/OverviewView';
+import { WorkflowsView } from './features/orchestration/WorkflowsView';
 import { ProjectsManagerView } from './features/projects/ProjectsManagerView';
 import { SettingsView } from './features/settings/SettingsView';
 import { TerminalWorkspace } from './features/terminals/TerminalWorkspace';
@@ -282,7 +282,16 @@ export function App() {
                   />
                 )}
 
-                {activeSection === 'tasks' && <PhasePlaceholder />}
+                {activeSection === 'tasks' && (
+                  <WorkflowsView
+                    onOpenFileInWorkspace={async (projectId, relativePath) => {
+                      await selectActiveProject(projectId);
+                      setActiveSection('workspace');
+                      await useProjectStore.getState().openFileTab(relativePath);
+                    }}
+                    onNavigateToSettings={() => setActiveSection('settings')}
+                  />
+                )}
               </div>
 
               {showWorkspaceTerminalDrawer && (
