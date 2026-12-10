@@ -247,6 +247,22 @@ describe('Phase 4 Milestone 5.5 — Execution Monitoring & Recovery UI', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Resume Revision' }));
     expect(onResumeRevision).toHaveBeenCalledWith('t1', 'Add unit tests');
+
+    // Cancelled workflow must NOT offer Retry Task or Resume Revision
+    const cancelledWf = makeWorkflow(projectId, { status: 'cancelled' });
+    const failedTask = makeTask(cancelledWf.id, projectId, { status: 'failed' });
+    render(
+      <TaskDetailPanel
+        workflow={cancelledWf}
+        task={failedTask}
+        executionEvents={[]}
+        onApproveTask={async () => {}}
+        onCancelTask={async () => {}}
+        onRetryTask={async () => {}}
+        onResumeRevisionTask={async () => {}}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Retry Task' })).toBeNull();
   });
 
   it('renders WorkflowsView, inspects tasks, and opens modified files from final report in Workspace', async () => {

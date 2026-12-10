@@ -50,8 +50,11 @@ export function StartupRecoveryBanner({
         <div className="flex items-center gap-2 font-medium text-amber-200">
           <RotateCcw className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span>
-            Startup Workflow Recovery ({reconciledReports.length} reconciled of{' '}
-            {summary.scannedWorkflows} scanned)
+            Startup Workflow Recovery (
+            {projectIdFilter
+              ? `${reconciledReports.length} reconciled in project · ${summary.reconciledWorkflows}/${summary.scannedWorkflows} total`
+              : `${reconciledReports.length} reconciled of ${summary.scannedWorkflows} scanned`}
+            )
           </span>
         </div>
         <button
