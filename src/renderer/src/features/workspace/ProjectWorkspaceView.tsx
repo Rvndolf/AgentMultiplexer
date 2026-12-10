@@ -13,6 +13,8 @@ import {
 import type { FileTreeNode, ProviderId } from '@shared/types';
 import { useActivityStore } from '../../stores/useActivityStore';
 import { useChatStore } from '../../stores/useChatStore';
+import { useCoordinatorStore } from '../../stores/useCoordinatorStore';
+import { useOrchestrationStore } from '../../stores/useOrchestrationStore';
 import { useProjectStore, type WorkspaceViewerTab } from '../../stores/useProjectStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { AgentActivityOverlay } from '../activity/AgentActivityOverlay';
@@ -26,12 +28,14 @@ interface ProjectWorkspaceViewProps {
   onBrowseDirectory: (defaultPath?: string) => Promise<string | null>;
   onLaunchProjectTerminal: (projectId: string, rootPath: string) => Promise<void>;
   onInspectAgentTerminal?: (terminalId: string) => void;
+  onNavigateToSettings?: () => void;
 }
 
 export function ProjectWorkspaceView({
   onBrowseDirectory,
   onLaunchProjectTerminal,
   onInspectAgentTerminal,
+  onNavigateToSettings,
 }: ProjectWorkspaceViewProps) {
   const {
     projects,
@@ -105,9 +109,31 @@ export function ProjectWorkspaceView({
     error: chatError,
     clearError: clearChatError,
     toggleHistoryCollapsed,
+    loadThread,
     submitPrompt,
     clearThread,
   } = useChatStore();
+
+  const coordinatorStatus = useCoordinatorStore((s) => s.status);
+  const {
+    workflowsById,
+    roles,
+    routingPreviewByWorkflowId,
+    isGeneratingDraft,
+    busyWorkflowIds,
+    error: orchestrationError,
+    clearError: clearOrchestrationError,
+    generateDraft,
+    createManualDraft,
+    previewRouting,
+    approveWorkflow,
+    discardDraft,
+    approveTask,
+    startWorkflow,
+    pauseWorkflow,
+    resumeWorkflow,
+    cancelWorkflow,
+  } = useOrchestrationStore();
 
   const projectActivities = activeProject
     ? activityEntries.filter((e) => e.projectId === activeProject.id)
@@ -405,8 +431,11 @@ export function ProjectWorkspaceView({
                 isLoading={isChatLoading}
                 isSubmitting={isChatSubmitting}
                 isRefreshingEnvironments={isLoadingEnvironments}
-                error={chatError}
-                onClearError={clearChatError}
+                error={chatError ?? orchestrationError}
+                onClearError={() => {
+                  clearChatError();
+                  clearOrchestrationError();
+                }}
                 onToggleHistory={toggleHistoryCollapsed}
                 onSelectProject={(projectId) => selectActiveProject(projectId)}
                 onSubmitPrompt={(promptText, provider) =>
@@ -423,6 +452,80 @@ export function ProjectWorkspaceView({
                   if (session) {
                     setBottomTerminalOpen(true);
                   }
+                }}
+                workflowsById={workflowsById}
+                roles={roles}
+                routingPreviewByWorkflowId={routingPreviewByWorkflowId}
+                coordinatorConfigured={Boolean(coordinatorStatus?.credential.configured)}
+                isGeneratingDraft={isGeneratingDraft}
+                busyWorkflowIds={busyWorkflowIds}
+                onNavigateToSettings={onNavigateToSettings}
+                onGenerateDraft={async (objective) => {
+                  const draft = await generateDraft({
+                    projectId: activeProject.id,
+                    objective,
+                    recordInChat: true,
+                  });
+                  if (draft) {
+                    await loadThread(activeProject.id);
+                    return true;
+                  }
+                  return false;
+                }}
+                onCreateManualDraft={async (payload) => {
+                  const draft = await createManualDraft({
+                    projectId: activeProject.id,
+                    title: payload.title,
+                    objective: payload.objective,
+                    summary: payload.summary,
+                    tasks: payload.tasks,
+                    recordInChat: true,
+                  });
+                  if (draft) {
+                    await loadThread(activeProject.id);
+                    return true;
+                  }
+                  return false;
+                }}
+                onPreviewRouting={async (workflowId) => {
+                  await previewRouting(activeProject.id, workflowId);
+                }}
+                onApproveWorkflow={async (workflowId, choice) => {
+                  await approveWorkflow({
+                    projectId: activeProject.id,
+                    workflowId,
+                    allowWriteActions: choice.allowWriteActions,
+                    approveWriteTaskIds: choice.approveWriteTaskIds,
+                  });
+                }}
+                onApproveAndStartWorkflow={async (workflowId, choice) => {
+                  const approved = await approveWorkflow({
+                    projectId: activeProject.id,
+                    workflowId,
+                    allowWriteActions: choice.allowWriteActions,
+                    approveWriteTaskIds: choice.approveWriteTaskIds,
+                  });
+                  if (approved) {
+                    await startWorkflow(activeProject.id, workflowId);
+                  }
+                }}
+                onStartWorkflow={async (workflowId) => {
+                  await startWorkflow(activeProject.id, workflowId);
+                }}
+                onDiscardDraft={async (workflowId) => {
+                  await discardDraft(activeProject.id, workflowId);
+                }}
+                onPauseWorkflow={async (workflowId) => {
+                  await pauseWorkflow(activeProject.id, workflowId);
+                }}
+                onResumeWorkflow={async (workflowId) => {
+                  await resumeWorkflow(activeProject.id, workflowId);
+                }}
+                onCancelWorkflow={async (workflowId) => {
+                  await cancelWorkflow(activeProject.id, workflowId);
+                }}
+                onApproveTask={async (workflowId, taskId) => {
+                  await approveTask(activeProject.id, workflowId, taskId);
                 }}
               />
             </div>
