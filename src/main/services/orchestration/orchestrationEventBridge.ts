@@ -72,44 +72,138 @@ function truncateToLimit(value: string, maxChars: number): { text: string; trunc
 }
 
 const MAX_SCRUB_DEPTH = 12;
+const TRUNCATED_DEPTH_SENTINEL = '[TRUNCATED_DEPTH]';
+const CIRCULAR_SENTINEL = '[CIRCULAR]';
+const UNSUPPORTED_OBJECT_SENTINEL = '[UNSUPPORTED_OBJECT]';
 const TERMINAL_WORKFLOW_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled', 'blocked']);
 
 /**
- * Recursively clones plain objects and arrays while scrubbing every string field
- * with scrubSensitiveStrings() without mutating the source value.
+ * Recursively clones plain objects, arrays, and supported built-in containers while
+ * scrubbing every string field with scrubSensitiveStrings() without mutating the source.
+ * Fails closed on excessive depth, circular references, and unknown object types.
  */
-function scrubStringsDeep<T>(value: T, depth = 0, seen?: WeakSet<object>): T {
+export function scrubStringsDeep<T>(
+  value: T,
+  depth = 0,
+  cache: WeakMap<object, unknown> = new WeakMap(),
+  active: WeakSet<object> = new WeakSet(),
+): T {
   if (value === null || value === undefined) {
     return value;
   }
   if (typeof value === 'string') {
     return scrubSensitiveStrings(value) as unknown as T;
   }
-  if (typeof value !== 'object' || depth > MAX_SCRUB_DEPTH) {
+  if (typeof value === 'function') {
+    return UNSUPPORTED_OBJECT_SENTINEL as unknown as T;
+  }
+  if (typeof value !== 'object') {
     return value;
   }
+  if (depth > MAX_SCRUB_DEPTH) {
+    return TRUNCATED_DEPTH_SENTINEL as unknown as T;
+  }
+
   const obj = value as unknown as object;
-  const tracker = seen ?? new WeakSet<object>();
-  if (tracker.has(obj)) {
-    return value;
+  if (active.has(obj)) {
+    return CIRCULAR_SENTINEL as unknown as T;
   }
-  tracker.add(obj);
+  if (cache.has(obj)) {
+    return cache.get(obj) as T;
+  }
 
   if (Array.isArray(value)) {
-    return value.map((item) => scrubStringsDeep(item, depth + 1, tracker)) as unknown as T;
+    const cloned: unknown[] = [];
+    cache.set(obj, cloned);
+    active.add(obj);
+    try {
+      for (const item of value) {
+        cloned.push(scrubStringsDeep(item, depth + 1, cache, active));
+      }
+      return cloned as unknown as T;
+    } finally {
+      active.delete(obj);
+    }
+  }
+
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as unknown as T;
+  }
+
+  if (value instanceof URL) {
+    const clonedUrl = new URL(value.toString());
+    if (clonedUrl.password) {
+      clonedUrl.password = '[REDACTED]';
+    }
+    return scrubSensitiveStrings(clonedUrl.toString()) as unknown as T;
+  }
+
+  if (value instanceof Error) {
+    const cloned: Record<string, unknown> = {
+      name: scrubSensitiveStrings(value.name),
+      message: scrubSensitiveStrings(value.message),
+    };
+    cache.set(obj, cloned);
+    active.add(obj);
+    try {
+      const errCause = (value as { cause?: unknown }).cause;
+      if (errCause !== undefined) {
+        cloned.cause = scrubStringsDeep(errCause, depth + 1, cache, active);
+      }
+      return cloned as unknown as T;
+    } finally {
+      active.delete(obj);
+    }
+  }
+
+  if (value instanceof Map) {
+    const cloned = new Map<unknown, unknown>();
+    cache.set(obj, cloned);
+    active.add(obj);
+    try {
+      for (const [k, v] of value.entries()) {
+        cloned.set(
+          scrubStringsDeep(k, depth + 1, cache, active),
+          scrubStringsDeep(v, depth + 1, cache, active),
+        );
+      }
+      return cloned as unknown as T;
+    } finally {
+      active.delete(obj);
+    }
+  }
+
+  if (value instanceof Set) {
+    const cloned = new Set<unknown>();
+    cache.set(obj, cloned);
+    active.add(obj);
+    try {
+      for (const item of value.values()) {
+        cloned.add(scrubStringsDeep(item, depth + 1, cache, active));
+      }
+      return cloned as unknown as T;
+    } finally {
+      active.delete(obj);
+    }
   }
 
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    return value;
+    return UNSUPPORTED_OBJECT_SENTINEL as unknown as T;
   }
 
   const cloned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    cloned[k] = scrubStringsDeep(v, depth + 1, tracker);
+  cache.set(obj, cloned);
+  active.add(obj);
+  try {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      cloned[scrubSensitiveStrings(k)] = scrubStringsDeep(v, depth + 1, cache, active);
+    }
+    return cloned as T;
+  } finally {
+    active.delete(obj);
   }
-  return cloned as T;
 }
 
 function scrubExecutionEvent(event: NormalizedExecutionEvent): NormalizedExecutionEvent {

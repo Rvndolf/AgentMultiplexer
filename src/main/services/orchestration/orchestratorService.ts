@@ -158,6 +158,7 @@ export class OrchestratorService {
   private readonly pendingProjectWakeups = new Map<string, Set<string>>();
   private readonly cancellingWorkflows = new Set<string>();
   private readonly cancellingProjects = new Set<string>();
+  private readonly inFlightProjectCancels = new Map<string, Promise<WorkflowRecord[]>>();
   private readonly inFlightStarts = new Map<string, Promise<WorkflowRecord>>();
   private readonly inFlightResumes = new Map<string, Promise<WorkflowRecord>>();
   private shuttingDown = false;
@@ -208,6 +209,14 @@ export class OrchestratorService {
     return `${workflowId}::${taskId}`;
   }
 
+  private normalizeProjectKey(projectId: string): string {
+    return projectId.trim();
+  }
+
+  private isProjectCancelling(projectId: string): boolean {
+    return this.cancellingProjects.has(this.normalizeProjectKey(projectId));
+  }
+
   isTaskInFlight(workflowId: string, taskId: string): boolean {
     return this.inFlightTaskKeys.has(this.taskKey(workflowId, taskId));
   }
@@ -227,7 +236,7 @@ export class OrchestratorService {
     if (current.status !== 'running') {
       return current;
     }
-    if (!this.cancellingWorkflows.has(workflowId) && !this.cancellingProjects.has(current.projectId)) {
+    if (!this.cancellingWorkflows.has(workflowId) && !this.isProjectCancelling(current.projectId)) {
       this.activeWorkflowProjects.set(current.id, current.projectId);
       await this.scheduleWorkflow(workflowId);
     }
@@ -273,7 +282,7 @@ export class OrchestratorService {
 
     const startPromise = (async () => {
       const workflow = await this.deps.workflowManager.getOrThrow(workflowId);
-      if (this.cancellingProjects.has(workflow.projectId)) {
+      if (this.isProjectCancelling(workflow.projectId)) {
         throw new Error(
           `Cannot start workflow "${workflowId}" while project "${workflow.projectId}" is being cancelled.`,
         );
@@ -295,7 +304,7 @@ export class OrchestratorService {
 
       if (
         !this.cancellingWorkflows.has(workflowId) &&
-        !this.cancellingProjects.has(current.projectId) &&
+        !this.isProjectCancelling(current.projectId) &&
         !this.shuttingDown
       ) {
         this.activeWorkflowProjects.set(current.id, current.projectId);
@@ -314,8 +323,19 @@ export class OrchestratorService {
     if (this.shuttingDown) {
       throw new Error('Orchestrator is shutting down.');
     }
+    if (this.cancellingWorkflows.has(workflowId)) {
+      throw new Error(
+        `Cannot approve task "${taskId}" while workflow "${workflowId}" is cancelling.`,
+      );
+    }
+    const existing = await this.deps.workflowManager.getOrThrow(workflowId);
+    if (this.isProjectCancelling(existing.projectId)) {
+      throw new Error(
+        `Cannot approve task "${taskId}" while project "${existing.projectId}" is being cancelled.`,
+      );
+    }
     const updated = await this.deps.workflowManager.approveTask(workflowId, taskId);
-    if (updated.status === 'running' && !this.cancellingProjects.has(updated.projectId)) {
+    if (updated.status === 'running' && !this.isProjectCancelling(updated.projectId)) {
       await this.scheduleWorkflow(workflowId);
     }
     return this.deps.workflowManager.getOrThrow(workflowId);
@@ -345,7 +365,7 @@ export class OrchestratorService {
 
     const resumePromise = (async () => {
       const existing = await this.deps.workflowManager.getOrThrow(workflowId);
-      if (this.cancellingProjects.has(existing.projectId)) {
+      if (this.isProjectCancelling(existing.projectId)) {
         throw new Error(
           `Cannot resume workflow "${workflowId}" while project "${existing.projectId}" is being cancelled.`,
         );
@@ -361,7 +381,7 @@ export class OrchestratorService {
 
       if (
         !this.cancellingWorkflows.has(workflowId) &&
-        !this.cancellingProjects.has(resumed.projectId) &&
+        !this.isProjectCancelling(resumed.projectId) &&
         !this.shuttingDown
       ) {
         this.activeWorkflowProjects.set(resumed.id, resumed.projectId);
@@ -439,7 +459,7 @@ export class OrchestratorService {
     const { workflow } = await this.deps.workflowManager.cancelTask(workflowId, taskId, reason);
     abortAndClear();
 
-    if (workflow.status === 'running') {
+    if (workflow.status === 'running' && !this.isProjectCancelling(workflow.projectId)) {
       await this.scheduleWorkflow(workflowId);
     }
     return this.deps.workflowManager.getOrThrow(workflowId);
@@ -449,6 +469,12 @@ export class OrchestratorService {
     projectId: string,
     reason = 'Project workflows cancelled.',
   ): Promise<WorkflowRecord[]> {
+    const projectKey = this.normalizeProjectKey(projectId);
+    const existingCancel = this.inFlightProjectCancels.get(projectKey);
+    if (existingCancel) {
+      return existingCancel;
+    }
+
     const NON_TERMINAL_STATUSES = new Set([
       'draft',
       'awaiting_approval',
@@ -456,12 +482,16 @@ export class OrchestratorService {
       'paused',
     ]);
 
-    this.cancellingProjects.add(projectId);
-    try {
+    this.cancellingProjects.add(projectKey);
+    let cancelPromise: Promise<WorkflowRecord[]> | null = null;
+    cancelPromise = (async () => {
+      const cancelledById = new Map<string, WorkflowRecord>();
+      const errorSet = new Set<string>();
+
       const collectTargets = async (): Promise<Set<string>> => {
         const ids = new Set<string>();
         for (const [workflowId, activeProjectId] of this.activeWorkflowProjects.entries()) {
-          if (activeProjectId === projectId) {
+          if (this.normalizeProjectKey(activeProjectId) === projectKey) {
             ids.add(workflowId);
           }
         }
@@ -469,70 +499,103 @@ export class OrchestratorService {
           ...this.inFlightStarts.keys(),
           ...this.inFlightResumes.keys(),
         ]) {
-          const wf = await this.deps.workflowManager.getById(inFlightId);
-          if (wf && wf.projectId === projectId && NON_TERMINAL_STATUSES.has(wf.status)) {
-            ids.add(wf.id);
+          try {
+            const wf = await this.deps.workflowManager.getById(inFlightId);
+            if (
+              wf &&
+              this.normalizeProjectKey(wf.projectId) === projectKey &&
+              NON_TERMINAL_STATUSES.has(wf.status)
+            ) {
+              ids.add(wf.id);
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            this.logger.warn('Failed to inspect in-flight workflow during project cancellation', {
+              projectId,
+              workflowId: inFlightId,
+              error: msg,
+            });
+            errorSet.add(`${inFlightId}: ${msg}`);
+            const activeProj = this.activeWorkflowProjects.get(inFlightId);
+            if (activeProj && this.normalizeProjectKey(activeProj) === projectKey) {
+              ids.add(inFlightId);
+            }
           }
         }
-        const persisted = await this.deps.workflowManager.listByProject(projectId);
-        for (const wf of persisted) {
-          if (NON_TERMINAL_STATUSES.has(wf.status)) {
-            ids.add(wf.id);
+        try {
+          const persisted = await this.deps.workflowManager.listByProject(projectId);
+          for (const wf of persisted) {
+            if (NON_TERMINAL_STATUSES.has(wf.status)) {
+              ids.add(wf.id);
+            }
           }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          this.logger.warn('Failed to list persisted workflows during project cancellation', {
+            projectId,
+            error: msg,
+          });
+          errorSet.add(`listByProject: ${msg}`);
         }
         return ids;
       };
 
-      const cancelledById = new Map<string, WorkflowRecord>();
-      const errors: string[] = [];
+      try {
+        // Up to two passes so any concurrent start/resume racing before cancellingProjects took effect is caught.
+        for (let pass = 0; pass < 2; pass++) {
+          const targetIds = await collectTargets();
+          const inFlightWaiters: Array<Promise<unknown>> = [];
+          for (const workflowId of targetIds) {
+            const startPromise = this.inFlightStarts.get(workflowId);
+            if (startPromise) inFlightWaiters.push(startPromise);
+            const resumePromise = this.inFlightResumes.get(workflowId);
+            if (resumePromise) inFlightWaiters.push(resumePromise);
+          }
 
-      // Up to two passes so any concurrent start/resume racing before cancellingProjects took effect is caught.
-      for (let pass = 0; pass < 2; pass++) {
-        const targetIds = await collectTargets();
-        const inFlightWaiters: Array<Promise<unknown>> = [];
-        for (const workflowId of targetIds) {
-          const startPromise = this.inFlightStarts.get(workflowId);
-          if (startPromise) inFlightWaiters.push(startPromise);
-          const resumePromise = this.inFlightResumes.get(workflowId);
-          if (resumePromise) inFlightWaiters.push(resumePromise);
-        }
+          let cancelledAny = false;
+          for (const workflowId of targetIds) {
+            try {
+              const wf = await this.cancelWorkflow(workflowId, reason);
+              cancelledById.set(wf.id, wf);
+              cancelledAny = true;
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              this.logger.warn('Failed to cancel project workflow', {
+                projectId,
+                workflowId,
+                error: msg,
+              });
+              errorSet.add(`${workflowId}: ${msg}`);
+            }
+          }
 
-        let cancelledAny = false;
-        for (const workflowId of targetIds) {
-          try {
-            const wf = await this.cancelWorkflow(workflowId, reason);
-            cancelledById.set(wf.id, wf);
-            cancelledAny = true;
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            this.logger.warn('Failed to cancel project workflow', {
-              projectId,
-              workflowId,
-              error: msg,
-            });
-            errors.push(`${workflowId}: ${msg}`);
+          if (inFlightWaiters.length > 0) {
+            await Promise.allSettled(inFlightWaiters);
+            continue;
+          }
+          if (!cancelledAny) {
+            break;
           }
         }
 
-        if (inFlightWaiters.length > 0) {
-          await Promise.allSettled(inFlightWaiters);
-          continue;
+        if (errorSet.size > 0) {
+          const errors = Array.from(errorSet);
+          throw new Error(
+            `Failed to cancel ${errors.length} workflow(s) for project "${projectId}": ${errors.join('; ')}`,
+          );
         }
-        if (!cancelledAny) {
-          break;
+
+        return Array.from(cancelledById.values());
+      } finally {
+        this.cancellingProjects.delete(projectKey);
+        if (this.inFlightProjectCancels.get(projectKey) === cancelPromise) {
+          this.inFlightProjectCancels.delete(projectKey);
         }
       }
+    })();
 
-      if (errors.length > 0) {
-        throw new Error(
-          `Failed to cancel ${errors.length} workflow(s) for project "${projectId}": ${errors.join('; ')}`,
-        );
-      }
-
-      return Array.from(cancelledById.values());
-    } finally {
-      this.cancellingProjects.delete(projectId);
-    }
+    this.inFlightProjectCancels.set(projectKey, cancelPromise);
+    return cancelPromise;
   }
 
   async retryTask(workflowId: string, taskId: string, reason: string): Promise<WorkflowRecord> {
@@ -541,6 +604,12 @@ export class OrchestratorService {
     }
     if (this.cancellingWorkflows.has(workflowId)) {
       throw new Error(`Cannot retry task "${taskId}" while workflow "${workflowId}" is cancelling.`);
+    }
+    const existing = await this.deps.workflowManager.getOrThrow(workflowId);
+    if (this.isProjectCancelling(existing.projectId)) {
+      throw new Error(
+        `Cannot retry task "${taskId}" while project "${existing.projectId}" is being cancelled.`,
+      );
     }
 
     const outcome = await this.deps.workflowManager.retryTaskAtomic(workflowId, taskId, {
@@ -554,7 +623,7 @@ export class OrchestratorService {
     if (
       outcome.workflow.status === 'running' &&
       !this.cancellingWorkflows.has(workflowId) &&
-      !this.cancellingProjects.has(outcome.workflow.projectId)
+      !this.isProjectCancelling(outcome.workflow.projectId)
     ) {
       this.activeWorkflowProjects.set(outcome.workflow.id, outcome.workflow.projectId);
       await this.scheduleWorkflow(workflowId);
@@ -577,6 +646,12 @@ export class OrchestratorService {
     if (this.cancellingWorkflows.has(workflowId)) {
       throw new Error(
         `Cannot resume revision for task "${taskId}" while workflow "${workflowId}" is cancelling.`,
+      );
+    }
+    const existing = await this.deps.workflowManager.getOrThrow(workflowId);
+    if (this.isProjectCancelling(existing.projectId)) {
+      throw new Error(
+        `Cannot resume revision for task "${taskId}" while project "${existing.projectId}" is being cancelled.`,
       );
     }
 
@@ -774,7 +849,7 @@ export class OrchestratorService {
     if (
       wf.status !== 'running' ||
       this.cancellingWorkflows.has(workflowId) ||
-      this.cancellingProjects.has(wf.projectId) ||
+      this.isProjectCancelling(wf.projectId) ||
       this.shuttingDown
     ) {
       return;

@@ -92,6 +92,7 @@ export class ExecutionManager implements TaskDispatcher {
   private readonly logger = new AppLogger('orchestration:execution');
   private readonly activeRuns = new Map<string, ActiveExecutionRun>();
   private readonly pendingPersistenceOps = new Set<Promise<void>>();
+  private persistenceFailedCount = 0;
   private readonly spawnProcess: HeadlessSpawnFn;
   private readonly processOps: ExecutionProcessLifecycleOps;
   private readonly platform: NodeJS.Platform;
@@ -117,14 +118,18 @@ export class ExecutionManager implements TaskDispatcher {
 
   async drainPendingPersistence(
     timeoutMs = 500,
-  ): Promise<{ drained: boolean; pendingCount: number }> {
+  ): Promise<{ drained: boolean; pendingCount: number; failedCount: number }> {
     const budgetMs = Math.max(0, timeoutMs);
     const deadline = Date.now() + budgetMs;
 
     while (this.pendingPersistenceOps.size > 0) {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
-        return { drained: false, pendingCount: this.pendingPersistenceOps.size };
+        return {
+          drained: false,
+          pendingCount: this.pendingPersistenceOps.size,
+          failedCount: this.persistenceFailedCount,
+        };
       }
       const snapshot = Array.from(this.pendingPersistenceOps);
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -146,11 +151,15 @@ export class ExecutionManager implements TaskDispatcher {
         }
       }
       if (timedOut) {
-        return { drained: this.pendingPersistenceOps.size === 0, pendingCount: this.pendingPersistenceOps.size };
+        return {
+          drained: this.pendingPersistenceOps.size === 0,
+          pendingCount: this.pendingPersistenceOps.size,
+          failedCount: this.persistenceFailedCount,
+        };
       }
     }
 
-    return { drained: true, pendingCount: 0 };
+    return { drained: true, pendingCount: 0, failedCount: this.persistenceFailedCount };
   }
 
   async cancelRun(workflowId: string, taskId: string): Promise<void> {
@@ -755,10 +764,21 @@ export class ExecutionManager implements TaskDispatcher {
     run.summary.pid = typeof child.pid === 'number' ? child.pid : null;
 
     const pendingPersistenceOps: Array<Promise<void>> = [];
-    const trackPersistence = (op: Promise<unknown>): void => {
+    const trackPersistence = (op: Promise<unknown>, operation: string): void => {
       const tracked = op.then(
         () => undefined,
-        () => undefined,
+        (error: unknown) => {
+          this.persistenceFailedCount += 1;
+          this.logger.warn('Execution persistence operation failed', {
+            operation,
+            workflowId: context.workflow.id,
+            taskId: context.task.id,
+            runId,
+            error: scrubSensitiveStrings(
+              error instanceof Error ? error.message : String(error),
+            ),
+          });
+        },
       );
       this.pendingPersistenceOps.add(tracked);
       void tracked.finally(() => {
@@ -772,6 +792,7 @@ export class ExecutionManager implements TaskDispatcher {
         this.deps.workflowManager.updateTaskExecutionMetadata(context.workflow.id, context.task.id, {
           executionRunId: runId,
         }),
+        'updateTaskExecutionMetadata',
       );
     }
 
@@ -808,6 +829,7 @@ export class ExecutionManager implements TaskDispatcher {
           source: 'agent',
           message: scrubSensitiveStrings(message).slice(0, 8000),
         }),
+        'appendTaskLog',
       );
     };
 
@@ -825,6 +847,7 @@ export class ExecutionManager implements TaskDispatcher {
                   nativeSessionId: evt.nativeSessionId,
                 },
               ),
+              'updateTaskExecutionMetadata',
             );
           }
         }

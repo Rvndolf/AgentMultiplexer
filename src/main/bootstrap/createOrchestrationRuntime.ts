@@ -62,6 +62,7 @@ export interface OrchestrationDisposeResult {
   persistenceDrained: boolean;
   timedOut: boolean;
   pendingPersistenceCount: number;
+  failedPersistenceCount: number;
 }
 
 export interface OrchestrationRuntime {
@@ -310,6 +311,7 @@ export function createOrchestrationRuntime(
       const remainingDrainMs = Math.max(0, drainDeadline - Date.now());
       const wfDrain = await workflowManager.drainPendingWrites(remainingDrainMs);
       const pendingPersistenceCount = execDrain.pendingCount + wfDrain.pendingCount;
+      const failedPersistenceCount = execDrain.failedCount;
       const persistenceDrained = execDrain.drained && wfDrain.drained;
       const timedOut = !persistenceDrained;
 
@@ -317,6 +319,11 @@ export function createOrchestrationRuntime(
         logger.warn('Shutdown persistence drain deadline expired before all writes settled', {
           drainBudgetMs,
           pendingPersistenceCount,
+          failedPersistenceCount,
+        });
+      } else if (failedPersistenceCount > 0) {
+        logger.warn('Shutdown persistence drain completed with failed execution writes', {
+          failedPersistenceCount,
         });
       }
 
@@ -328,6 +335,7 @@ export function createOrchestrationRuntime(
         persistenceDrained,
         timedOut,
         pendingPersistenceCount,
+        failedPersistenceCount,
       };
     })();
 

@@ -598,6 +598,7 @@ describe('Phase 4 Milestone 5.1 — Main-Process Orchestration Bootstrap & Lifec
       persistenceDrained: true,
       timedOut: false,
       pendingPersistenceCount: 0,
+      failedPersistenceCount: 0,
     });
 
     // Now test bounded timeout when a write hangs past persistenceDrainMs.
@@ -869,5 +870,188 @@ describe('Phase 4 Milestone 5.1 — Main-Process Orchestration Bootstrap & Lifec
     ).rejects.toThrow('Corrupt project file');
 
     await h.runtime.disposeAsync(250);
+  });
+
+  it('M5.1.1-02: single-flights overlapping cancelProjectWorkflows, blocks pre-mutation retries/revisions/approvals, and cancels active runs even when listByProject fails', async () => {
+    const h = await setupTestHarness();
+    const makeSingleTaskDraft = (projectId: string, title: string, writeAccessRequired = false) =>
+      buildManualDraftWorkflow({
+        projectId,
+        title,
+        objective: 'Cancel race hardening',
+        tasks: [
+          {
+            id: 't1',
+            title: 'Task 1',
+            description: 'Work',
+            roleId: 'researcher',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired,
+          },
+        ],
+      });
+
+    const wfRunning = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Active Running'),
+    );
+    await h.runtime.workflowManager.approveWorkflow(wfRunning.id);
+    await h.runtime.orchestratorService.startWorkflow(wfRunning.id);
+
+    await vi.waitFor(
+      () => {
+        expect(h.runtime.executionManager.listActiveRuns()).toHaveLength(1);
+      },
+      { timeout: 5000 },
+    );
+
+    const wfFailed = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Failed For Retry', true),
+    );
+    await h.runtime.workflowManager.approveWorkflow(wfFailed.id, {
+      approveWriteTaskIds: ['t1'],
+    });
+    await h.runtime.workflowManager.transitionWorkflowStatus(wfFailed.id, 'running', 'Start');
+    await h.runtime.workflowManager.transitionTaskStatus(wfFailed.id, 't1', 'ready');
+    await h.runtime.workflowManager.transitionTaskStatus(wfFailed.id, 't1', 'assigned');
+    await h.runtime.workflowManager.transitionTaskStatus(wfFailed.id, 't1', 'running');
+    await h.runtime.workflowManager.transitionTaskStatus(wfFailed.id, 't1', 'failed', {
+      error: 'Simulated failure',
+    });
+
+    // Hold cancelWorkflow behind a deferred barrier so two cancelProjectWorkflows calls overlap.
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const origCancelWorkflow = h.runtime.workflowManager.cancelWorkflow.bind(
+      h.runtime.workflowManager,
+    );
+    let gatedOnce = false;
+    const cancelSpy = vi
+      .spyOn(h.runtime.workflowManager, 'cancelWorkflow')
+      .mockImplementation(async (wfId, reason, buildReport) => {
+        if (!gatedOnce) {
+          gatedOnce = true;
+          await barrier;
+        }
+        return origCancelWorkflow(wfId, reason, buildReport);
+      });
+
+    const cancelCall1 = h.runtime.orchestratorService.cancelProjectWorkflows(
+      h.projectA.id,
+      'Project removal 1',
+    );
+    const cancelCall2 = h.runtime.orchestratorService.cancelProjectWorkflows(
+      h.projectA.id,
+      'Project removal 2',
+    );
+
+    // Wait until cancelCall1 is parked inside the barrier.
+    await vi.waitFor(() => {
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // While project cancellation is in progress, mutating operations must be rejected BEFORE mutating persisted state.
+    await expect(
+      h.runtime.orchestratorService.retryTask(wfFailed.id, 't1', 'Late retry'),
+    ).rejects.toThrow(/being cancelled/i);
+    await expect(
+      h.runtime.orchestratorService.resumeRevisionTask(wfFailed.id, 't1', 'Late revision'),
+    ).rejects.toThrow(/being cancelled/i);
+    await expect(
+      h.runtime.orchestratorService.approveAndContinueTask(wfFailed.id, 't1'),
+    ).rejects.toThrow(/being cancelled/i);
+
+    const failedSnapshotDuringCancel = await h.runtime.workflowManager.getOrThrow(wfFailed.id);
+    expect(failedSnapshotDuringCancel.tasks[0]!.retryCount).toBe(0);
+    expect(failedSnapshotDuringCancel.tasks[0]!.status).toBe('failed');
+
+    releaseBarrier();
+    const [res1, res2] = await Promise.all([cancelCall1, cancelCall2]);
+    expect(res1.map((w) => w.id).sort()).toEqual([wfFailed.id, wfRunning.id].sort());
+    expect(res2.map((w) => w.id).sort()).toEqual([wfFailed.id, wfRunning.id].sort());
+    cancelSpy.mockRestore();
+
+    // Now test listByProject failure while an active child process is running: must still terminate the child AND reject.
+    const wfRunning2 = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Active During List Error'),
+    );
+    await h.runtime.workflowManager.approveWorkflow(wfRunning2.id);
+    await h.runtime.orchestratorService.startWorkflow(wfRunning2.id);
+    await vi.waitFor(
+      () => {
+        expect(h.runtime.executionManager.listActiveRuns()).toHaveLength(1);
+      },
+      { timeout: 5000 },
+    );
+
+    vi.spyOn(h.runtime.workflowManager, 'listByProject').mockRejectedValueOnce(
+      new Error('Corrupt workflows JSON'),
+    );
+    await expect(
+      h.runtime.orchestratorService.cancelProjectWorkflows(h.projectA.id, 'Corrupt list test'),
+    ).rejects.toThrow('Corrupt workflows JSON');
+
+    expect(h.runtime.executionManager.listActiveRuns()).toHaveLength(0);
+    expect((await h.runtime.workflowManager.getOrThrow(wfRunning2.id)).status).toBe('cancelled');
+
+    await h.runtime.disposeAsync(250);
+  });
+
+  it('M5.1.1-03: logs scrubbed warnings on ExecutionManager persistence failures and reports failedCount on drain', async () => {
+    const h = await setupTestHarness();
+    const secret = 'sk-ant-api03-persistsecret123456';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const metaSpy = vi
+      .spyOn(h.runtime.workflowManager, 'updateTaskExecutionMetadata')
+      .mockRejectedValue(new Error(`Disk write failed for ${secret}`));
+
+    const wf = await h.runtime.workflowManager.persistDraftWorkflow(
+      buildManualDraftWorkflow({
+        projectId: h.projectA.id,
+        title: 'Persistence Failure Visibility',
+        objective: 'Observe rejected persistence',
+        tasks: [
+          {
+            id: 't1',
+            title: 'Task 1',
+            description: 'Run',
+            roleId: 'researcher',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: false,
+          },
+        ],
+      }),
+    );
+
+    await h.runtime.workflowManager.approveWorkflow(wf.id);
+    await h.runtime.orchestratorService.startWorkflow(wf.id);
+
+    await vi.waitFor(
+      () => {
+        expect(metaSpy).toHaveBeenCalled();
+        expect(h.runtime.executionManager.listActiveRuns()).toHaveLength(1);
+      },
+      { timeout: 5000 },
+    );
+
+    const disposeResult = await h.runtime.disposeAsync(250, { persistenceDrainMs: 500 });
+    expect(disposeResult.persistenceDrained).toBe(true);
+    expect(disposeResult.failedPersistenceCount).toBeGreaterThanOrEqual(1);
+
+    const warnLines = warnSpy.mock.calls.map((args) => args.join(' '));
+    const persistenceWarn = warnLines.find((line) =>
+      line.includes('Execution persistence operation failed'),
+    );
+    expect(persistenceWarn).toBeDefined();
+    expect(persistenceWarn).not.toContain(secret);
+    expect(persistenceWarn).toContain('[REDACTED]');
+
+    warnSpy.mockRestore();
   });
 });

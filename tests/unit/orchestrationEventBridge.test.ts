@@ -8,7 +8,10 @@ import type {
   WorkflowRecord,
 } from '@shared/types';
 import { AgentActivityService } from '@main/services/activity/agentActivityService';
-import { OrchestrationEventBridge } from '@main/services/orchestration/orchestrationEventBridge';
+import {
+  OrchestrationEventBridge,
+  scrubStringsDeep,
+} from '@main/services/orchestration/orchestrationEventBridge';
 
 function makeWorkflow(overrides: Partial<WorkflowRecord> = {}): WorkflowRecord {
   const now = new Date().toISOString();
@@ -554,5 +557,118 @@ describe('OrchestrationEventBridge', () => {
     // Further events after dispose are ignored.
     bridge.handleWorkflowUpdated({ ...wf, status: 'completed' });
     expect(workflows).toHaveLength(1);
+  });
+
+  it('M5.1.1-01: fails closed on deep nesting, shared refs, circular refs, Error/URL/Map/Set, and unknown objects without mutating inputs', () => {
+    const deepSecret = 'sk-ant-api03-deepsecret123456';
+    const sharedSecret = 'sk-ant-api03-sharedsecret123456';
+    const cycleSecret = 'Bearer cycleTokenValue123456789';
+    const errorSecret = 'Bearer errTokenValue123456789';
+    const causeSecret = 'sk-proj-causeSecret1234567890';
+    const urlPass = 'secretUrlPassword123';
+    const urlToken = 'sk-ant-api03-urlquerysecret12';
+    const mapSecret = 'sk-ant-api03-mapsecret1234567';
+    const setSecret = 'sk-ant-api03-setsecret1234567';
+    const customSecret = 'sk-ant-api03-customobjsecret1';
+
+    // 1. Depth >= 15 fails closed with [TRUNCATED_DEPTH]
+    let nested: Record<string, unknown> = { secret: deepSecret };
+    for (let i = 0; i < 16; i += 1) {
+      nested = { child: nested };
+    }
+    const scrubbedNested = scrubStringsDeep(nested);
+    const nestedJson = JSON.stringify(scrubbedNested);
+    expect(nestedJson).not.toContain(deepSecret);
+    expect(nestedJson).toContain('[TRUNCATED_DEPTH]');
+
+    // 2. Shared object referenced in two locations is scrubbed in both
+    const sharedObj = { token: sharedSecret, ok: 'keep-me' };
+    const withShared = { first: sharedObj, second: sharedObj };
+    const scrubbedShared = scrubStringsDeep(withShared);
+    expect(JSON.stringify(scrubbedShared)).not.toContain(sharedSecret);
+    expect(scrubbedShared.first).not.toBe(sharedObj);
+    expect(scrubbedShared.first.token).toBe('[REDACTED]');
+    expect(scrubbedShared.second.token).toBe('[REDACTED]');
+    expect(sharedObj.token).toBe(sharedSecret);
+
+    // 3. Cyclic object does not throw and produces JSON-serializable scrubbed output
+    const cyclic: { label: string; self?: unknown } = { label: `auth ${cycleSecret}` };
+    cyclic.self = cyclic;
+    const scrubbedCyclic = scrubStringsDeep(cyclic);
+    const cyclicJson = JSON.stringify(scrubbedCyclic);
+    expect(cyclicJson).not.toContain(cycleSecret);
+    expect(cyclicJson).toContain('[CIRCULAR]');
+    expect(cyclic.label).toContain(cycleSecret);
+
+    // 4. Error with Bearer token and cause
+    const err = new Error(`Request failed with ${errorSecret}`, {
+      cause: new Error(`Nested ${causeSecret}`),
+    });
+    const scrubbedErr = scrubStringsDeep(err) as unknown as {
+      name: string;
+      message: string;
+      cause: { message: string };
+    };
+    expect(scrubbedErr.message).not.toContain(errorSecret);
+    expect(scrubbedErr.cause.message).not.toContain(causeSecret);
+    expect(err.message).toContain(errorSecret);
+
+    // 5. URL with password & query secret
+    const url = new URL(`https://user:${urlPass}@example.com/cb?key=${urlToken}`);
+    const scrubbedUrl = scrubStringsDeep(url) as unknown as string;
+    expect(scrubbedUrl).not.toContain(urlPass);
+    expect(scrubbedUrl).not.toContain(urlToken);
+
+    // 6. Map and Set
+    const secretMap = new Map<string, string>([['k', `val ${mapSecret}`]]);
+    const secretSet = new Set<string>([`item ${setSecret}`]);
+    const scrubbedMap = scrubStringsDeep(secretMap);
+    const scrubbedSet = scrubStringsDeep(secretSet);
+    expect(Array.from(scrubbedMap.values())[0]).not.toContain(mapSecret);
+    expect(Array.from(scrubbedSet.values())[0]).not.toContain(setSecret);
+    expect(Array.from(secretMap.values())[0]).toContain(mapSecret);
+    expect(Array.from(secretSet.values())[0]).toContain(setSecret);
+
+    // 7. Unknown class instance fails closed
+    class CustomBox {
+      constructor(public readonly secret: string) {}
+    }
+    const custom = new CustomBox(customSecret);
+    const scrubbedCustom = scrubStringsDeep({ custom });
+    expect(JSON.stringify(scrubbedCustom)).not.toContain(customSecret);
+    expect(scrubbedCustom.custom as unknown).toBe('[UNSUPPORTED_OBJECT]');
+
+    // 8. End-to-end emission via RecoverySummary / WorkflowUpdated contains none of the secrets
+    const bridge = new OrchestrationEventBridge({ workflowThrottleMs: 0 });
+    bridges.push(bridge);
+    const emittedSummaries: StartupRecoverySummary[] = [];
+    bridge.onRecoverySummary((s) => emittedSummaries.push(s));
+    bridge.publishRecoverySummary({
+      scannedWorkflows: 1,
+      reconciledWorkflows: 0,
+      resumedWorkflowIds: [],
+      reports: [],
+      warnings: [
+        JSON.stringify(scrubbedNested),
+        JSON.stringify(scrubbedCyclic),
+        JSON.stringify(scrubbedErr),
+        String(scrubbedUrl),
+      ],
+    });
+    const summaryJson = JSON.stringify(emittedSummaries[0]);
+    for (const secret of [
+      deepSecret,
+      sharedSecret,
+      cycleSecret,
+      errorSecret,
+      causeSecret,
+      urlPass,
+      urlToken,
+      mapSecret,
+      setSecret,
+      customSecret,
+    ]) {
+      expect(summaryJson).not.toContain(secret);
+    }
   });
 });
