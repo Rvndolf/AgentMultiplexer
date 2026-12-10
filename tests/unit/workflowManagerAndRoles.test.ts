@@ -616,4 +616,147 @@ describe('RoleRegistry & WorkflowManager', () => {
     const missingProjectId = crypto.randomUUID();
     expect(await manager.listByProject(missingProjectId)).toEqual([]);
   });
+
+  it('M4.1-01 & M4.1-02: isolates quarantine files from listAll/getById, avoids phantom files or collisions, and isolates corrupt/future-version files across projects', async () => {
+    const dir = await makeTempDir();
+    const workflowsDir = path.join(dir, 'workflows');
+    await fs.mkdir(workflowsDir, { recursive: true });
+    const manager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const now = new Date().toISOString();
+
+    const makeValidV1 = (projId: string, wfId: string, title: string) => ({
+      schemaVersion: 1,
+      id: wfId,
+      projectId: projId,
+      title,
+      objective: 'Keep valid',
+      status: 'completed',
+      mode: 'manual',
+      coordinatorProviderId: null,
+      coordinatorModelId: null,
+      executionSettings: {
+        maxConcurrency: 2,
+        maxConcurrentWriteTasks: 1,
+        defaultMaxRetries: 2,
+        defaultTimeoutMs: 60000,
+        requireApprovalBeforeRun: true,
+        allowWriteActions: false,
+        allowOpenCodeAutoApprove: false,
+      },
+      tasks: [
+        {
+          id: 't1',
+          workflowId: wfId,
+          projectId: projId,
+          title: 'Done',
+          description: 'Done',
+          roleId: 'researcher',
+          priority: 'medium',
+          status: 'completed',
+          dependencies: [],
+          acceptanceCriteria: ['Done'],
+          requiresApproval: false,
+          writeAccessRequired: false,
+          assignedProviderId: 'codex',
+          assignedAccountId: null,
+          assignmentReason: null,
+          executionRunId: null,
+          associatedTerminalId: null,
+          nativeSessionId: null,
+          retryCount: 0,
+          maxRetries: 2,
+          revisionFeedback: null,
+          report: null,
+          evaluation: null,
+          error: null,
+          logs: [],
+          createdAt: now,
+          startedAt: now,
+          completedAt: now,
+        },
+      ],
+      risks: [],
+      planSummary: null,
+      finalReport: null,
+      history: [],
+      createdAt: now,
+      updatedAt: now,
+      approvedAt: now,
+      completedAt: now,
+    });
+
+    // Project A (corrupt JSON), Project B (healthy), Project C (future schemaVersion), Project D (mixed v1 -> quarantine)
+    const projA = crypto.randomUUID();
+    const projB = crypto.randomUUID();
+    const projC = crypto.randomUUID();
+    const projD = crypto.randomUUID();
+    const wfBId = crypto.randomUUID();
+    const wfDId = crypto.randomUUID();
+
+    await fs.writeFile(path.join(workflowsDir, `${projA}.json`), '{corrupt-project-a', 'utf8');
+    await fs.writeFile(
+      path.join(workflowsDir, `${projB}.json`),
+      JSON.stringify({ schemaVersion: 1, data: [makeValidV1(projB, wfBId, 'Healthy B')] }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(workflowsDir, `${projC}.json`),
+      JSON.stringify({ schemaVersion: 99, data: [] }),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(workflowsDir, `${projD}.json`),
+      JSON.stringify({
+        schemaVersion: 1,
+        data: [makeValidV1(projD, wfDId, 'Healthy D'), { id: 'bad-d' }],
+      }),
+      'utf8',
+    );
+    // Unrelated and temp files in workflows/ must be ignored
+    await fs.writeFile(path.join(workflowsDir, 'notes.txt'), 'ignore', 'utf8');
+    await fs.writeFile(path.join(workflowsDir, `${projB}.json.123.tmp`), 'ignore', 'utf8');
+    await fs.writeFile(path.join(workflowsDir, '.hidden.json'), 'ignore', 'utf8');
+
+    const { workflows, skippedFiles } = await manager.listAllWithDiagnostics();
+    expect(workflows.map((w) => w.id).sort()).toEqual([wfBId, wfDId].sort());
+    expect(skippedFiles.map((s) => s.projectId).sort()).toEqual([projA, projC].sort());
+    expect(skippedFiles.find((s) => s.projectId === projA)?.failureKind).toBe('corrupt_file');
+    expect(skippedFiles.find((s) => s.projectId === projC)?.failureKind).toBe(
+      'unsupported_schema_version',
+    );
+
+    // Repeated listAll() must NOT create phantom files in workflows/
+    const beforeFiles = (await fs.readdir(workflowsDir)).sort();
+    await manager.listAll();
+    const afterFiles = (await fs.readdir(workflowsDir)).sort();
+    expect(afterFiles).toEqual(beforeFiles);
+
+    // Direct listByProject(A) and listByProject(C) still throw strictly
+    await expect(manager.listByProject(projA)).rejects.toThrow(PersistenceCorruptFileError);
+    await expect(manager.listByProject(projC)).rejects.toThrow(UnsupportedSchemaVersionError);
+
+    // Unindexed getById() on a fresh WorkflowManager still finds B despite A being corrupt
+    const freshManager = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    const foundB = await freshManager.getById(wfBId);
+    expect(foundB?.id).toBe(wfBId);
+
+    // Rapid repeated quarantine writes for the same project produce distinct non-colliding files
+    const projE = crypto.randomUUID();
+    const wfEId = crypto.randomUUID();
+    const mixedPayload = JSON.stringify({
+      schemaVersion: 1,
+      data: [makeValidV1(projE, wfEId, 'Healthy E'), { id: 'bad-e' }],
+    });
+    await fs.writeFile(path.join(workflowsDir, `${projE}.json`), mixedPayload, 'utf8');
+    await freshManager.listByProject(projE);
+    // Overwrite with v1 again on a fresh manager and migrate immediately in the same ms
+    await fs.writeFile(path.join(workflowsDir, `${projE}.json`), mixedPayload, 'utf8');
+    const freshManager2 = new WorkflowManager({ storageDir: dir, roleRegistry: new RoleRegistry() });
+    await freshManager2.listByProject(projE);
+
+    const quarantineFiles = (await fs.readdir(path.join(workflowsDir, 'quarantine'))).filter(
+      (f) => f.startsWith(`${projE}.json.v1.quarantine.`),
+    );
+    expect(quarantineFiles.length).toBeGreaterThanOrEqual(2);
+  });
 });

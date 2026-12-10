@@ -588,4 +588,73 @@ describe('Phase 4 Milestone 4 Stage D — Persisted Workflow Recovery After Rest
     expect(report?.providerId).toBe('unknown');
     expect(report?.evidence).toContain('providerAttributed=false');
   });
+
+  it('M4.1-02 & M4.1-04: isolates corrupt/future-version projects while recovering healthy projects and reports accurate resumed status on cancel race', async () => {
+    const { dir, project, workflowManager } = await createRestartableEnv();
+    const wfHealthy = await workflowManager.createManual({
+      projectId: project.id,
+      title: 'Healthy Interrupted',
+      objective: 'Recover despite corrupt sibling project',
+      tasks: [makeTask('t1')],
+    });
+    await workflowManager.approveWorkflow(wfHealthy.id);
+    await workflowManager.transitionWorkflowStatus(wfHealthy.id, 'running', 'Start');
+    await workflowManager.transitionTaskStatus(wfHealthy.id, 't1', 'ready');
+    await workflowManager.transitionTaskStatus(wfHealthy.id, 't1', 'assigned');
+    await workflowManager.transitionTaskStatus(wfHealthy.id, 't1', 'running');
+
+    // Add corrupt Project A and future-schema Project C beside healthy project
+    const workflowsDir = path.join(dir, 'workflows');
+    const corruptProj = `aaa-corrupt-${crypto.randomUUID()}`;
+    const futureProj = `zzz-future-${crypto.randomUUID()}`;
+    const corruptBytes = '{not-valid-json';
+    const futureBytes = JSON.stringify({ schemaVersion: 99, data: [] });
+    await fs.writeFile(path.join(workflowsDir, `${corruptProj}.json`), corruptBytes, 'utf8');
+    await fs.writeFile(path.join(workflowsDir, `${futureProj}.json`), futureBytes, 'utf8');
+
+    const restarted = await createRestartableEnv(dir);
+    const summary = await restarted.recovery.reconcileOnStartup();
+
+    expect(summary.reconciledWorkflows).toBe(1);
+    expect(summary.skippedCorruptFiles).toHaveLength(2);
+    expect(summary.warnings).toHaveLength(2);
+    expect((await restarted.workflowManager.getOrThrow(wfHealthy.id)).status).toBe('paused');
+    // Corrupt and future-version files remain untouched on disk
+    expect(await fs.readFile(path.join(workflowsDir, `${corruptProj}.json`), 'utf8')).toBe(
+      corruptBytes,
+    );
+    expect(await fs.readFile(path.join(workflowsDir, `${futureProj}.json`), 'utf8')).toBe(
+      futureBytes,
+    );
+
+    // M4.1-04: Cancellation between reconciliation and resumeRecoveredWorkflow() must report resumed: false
+    const { dir: dir2, project: proj2, workflowManager: wm2 } = await createRestartableEnv();
+    const wfRace = await wm2.createManual({
+      projectId: proj2.id,
+      title: 'Cancel Before Resume',
+      objective: 'Accurate resumed reporting',
+      tasks: [makeTask('t1')],
+    });
+    await wm2.approveWorkflow(wfRace.id);
+    await wm2.transitionWorkflowStatus(wfRace.id, 'running', 'Start');
+    await wm2.transitionTaskStatus(wfRace.id, 't1', 'ready');
+    await wm2.transitionTaskStatus(wfRace.id, 't1', 'assigned');
+    await wm2.transitionTaskStatus(wfRace.id, 't1', 'running');
+
+    const raceEnv = await createRestartableEnv(dir2);
+    raceEnv.orchestrator.setDispatcher({
+      dispatch: async (ctx) => ({ status: 'completed', report: makeReport(ctx.task.id) }),
+    });
+    const origResume = raceEnv.orchestrator.resumeRecoveredWorkflow.bind(raceEnv.orchestrator);
+    vi.spyOn(raceEnv.orchestrator, 'resumeRecoveredWorkflow').mockImplementation(async (id) => {
+      await raceEnv.orchestrator.cancelWorkflow(id, 'Cancelled right before resume');
+      return origResume(id);
+    });
+
+    const raceSummary = await raceEnv.recovery.reconcileOnStartup({ autoResumeWorkflows: true });
+    expect(raceSummary.resumedWorkflowIds).toEqual([]);
+    const raceReport = raceSummary.reports.find((r) => r.workflowId === wfRace.id);
+    expect(raceReport?.resumed).toBe(false);
+    expect((await raceEnv.workflowManager.getOrThrow(wfRace.id)).status).toBe('cancelled');
+  });
 });

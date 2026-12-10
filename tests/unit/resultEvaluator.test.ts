@@ -538,4 +538,136 @@ describe('ResultEvaluator', () => {
     );
     expect(symlinkFail.verdict).toBe('revision_required');
   });
+
+  it('M4.1-03: rejects coordinator approval omitting required custom criteria and prevents optional structured criteria from bypassing plain-string checks', async () => {
+    const dir = await makeTempDir();
+
+    // 1. Coordinator returns approved while omitting required custom criterion -> revision_required
+    const omittingCoord = {
+      evaluateTaskReport: vi.fn(async () => ({
+        taskId: 't-1',
+        verdict: 'approved' as const,
+        summary: 'Looks good',
+        criteriaResults: [{ criterion: 'Unrelated item', met: true, evidence: 'ok' }],
+        revisionFeedback: null,
+        evaluatedBy: 'anthropic' as const,
+        evaluatedAt: new Date().toISOString(),
+      })),
+    };
+    const omittingEval = new ResultEvaluator({ coordinatorAgentService: omittingCoord });
+    const omittedRes = await omittingEval.evaluate(
+      makeContext(dir, {
+        structuredCriteria: [
+          { id: 'c-req', kind: 'custom', description: 'Follows SOLID principles', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport() },
+    );
+    expect(omittedRes.verdict).toBe('revision_required');
+    expect(omittedRes.evaluation?.criteriaResults.some((c) => c.criterionId === 'c-req' && !c.met)).toBe(true);
+
+    // 2. Unmet optional (required: false) structured criterion does NOT block approval
+    const optionalCoord = {
+      evaluateTaskReport: vi.fn(async () => ({
+        taskId: 't-1',
+        verdict: 'approved' as const,
+        summary: 'Core done',
+        criteriaResults: [
+          { criterion: 'Follows SOLID principles', met: true, evidence: 'Verified' },
+          { criterion: 'Nice-to-have polish', met: false, evidence: 'Skipped optional' },
+        ],
+        revisionFeedback: null,
+        evaluatedBy: 'anthropic' as const,
+        evaluatedAt: new Date().toISOString(),
+      })),
+    };
+    const optEval = new ResultEvaluator({ coordinatorAgentService: optionalCoord });
+    const optPass = await optEval.evaluate(
+      makeContext(dir, {
+        structuredCriteria: [
+          { id: 'c-req', kind: 'custom', description: 'Follows SOLID principles', required: true },
+          { id: 'c-opt', kind: 'custom', description: 'Nice-to-have polish', required: false },
+        ],
+      }),
+      { status: 'completed', report: makeReport() },
+    );
+    expect(optPass.verdict).toBe('completed');
+
+    // 3. Optional-only structured criteria alongside plain-string "All unit tests pass" (with no test evidence) MUST reject
+    const plainEval = new ResultEvaluator();
+    const bypassAttempt = await plainEval.evaluate(
+      makeContext(dir, {
+        acceptanceCriteria: ['All unit tests pass'],
+        structuredCriteria: [
+          { id: 'c-opt', kind: 'output_contains', description: 'Optional note', expectedText: 'All tests passed', required: false },
+        ],
+      }),
+      {
+        status: 'completed',
+        report: makeReport({ commandsExecuted: ['git status'], testResults: [] }),
+      },
+    );
+    expect(bypassAttempt.verdict).toBe('revision_required');
+    expect(bypassAttempt.evaluation?.outcomeClass).toBe('inconclusive');
+  });
+
+  it('M4.1-05: normalizes deleted and nested nonexistent in-root paths across symlinked ancestors while rejecting outside-root and symlink-escape paths', async () => {
+    const root = await makeTempDir();
+    const repoDir = path.join(root, 'repo');
+    const repoAlias = path.join(root, 'repo-alias');
+    const outsideDir = path.join(root, 'outside');
+    await fs.mkdir(path.join(repoDir, 'src'), { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.symlink(repoDir, repoAlias);
+    await fs.symlink(outsideDir, path.join(repoDir, 'escape-dir'));
+
+    const existingFile = path.join(repoDir, 'src/existing.ts');
+    await fs.writeFile(existingFile, 'export const x = 1;\n', 'utf8');
+
+    const evaluator = new ResultEvaluator();
+
+    // Existing file via symlinked ancestor (like /var -> /private/var)
+    const existingViaAlias = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c1', kind: 'file_modified', description: 'existing.ts', targetPath: 'src/existing.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [path.join(repoAlias, 'src/existing.ts')] }) },
+    );
+    expect(existingViaAlias.verdict).toBe('completed');
+
+    // Deleted file in existing directory via symlinked ancestor
+    const deletedViaAlias = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c2', kind: 'file_modified', description: 'deleted.ts', targetPath: 'src/deleted.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [path.join(repoAlias, 'src/deleted.ts')] }) },
+    );
+    expect(deletedViaAlias.verdict).toBe('completed');
+
+    // Nested nonexistent path via symlinked ancestor
+    const nestedNonexistent = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c3', kind: 'file_modified', description: 'nested deleted.ts', targetPath: 'src/newdir/sub/deleted.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [path.join(repoAlias, 'src/newdir/sub/deleted.ts')] }) },
+    );
+    expect(nestedNonexistent.verdict).toBe('completed');
+
+    // Nonexistent file inside symlink escape -> MUST reject
+    const escapeNonexistent = await evaluator.evaluate(
+      makeContext(repoDir, {
+        structuredCriteria: [
+          { id: 'c4', kind: 'file_modified', description: 'escape', targetPath: 'escape-dir/deleted.ts', required: true },
+        ],
+      }),
+      { status: 'completed', report: makeReport({ filesModified: [path.join(repoDir, 'escape-dir/deleted.ts')] }) },
+    );
+    expect(escapeNonexistent.verdict).toBe('revision_required');
+  });
 });
