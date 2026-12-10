@@ -217,6 +217,44 @@ export class WorkflowManager {
     return next;
   }
 
+  async drainPendingWrites(
+    timeoutMs = 500,
+  ): Promise<{ drained: boolean; pendingCount: number }> {
+    const budgetMs = Math.max(0, timeoutMs);
+    const deadline = Date.now() + budgetMs;
+
+    while (this.projectLocks.size > 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { drained: false, pendingCount: this.projectLocks.size };
+      }
+      const snapshot = Array.from(this.projectLocks.values());
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, remainingMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      }
+      if (timedOut) {
+        return { drained: this.projectLocks.size === 0, pendingCount: this.projectLocks.size };
+      }
+    }
+
+    return { drained: true, pendingCount: 0 };
+  }
+
   private cloneWorkflow(record: WorkflowRecord): WorkflowRecord {
     return structuredClone(record);
   }
@@ -379,10 +417,35 @@ export class WorkflowManager {
         `Cannot persist workflow "${validated.id}" as draft from status "${validated.status}".`,
       );
     }
+    if (validated.approvedAt !== null) {
+      throw new Error(
+        `Cannot persist draft workflow "${validated.id}" with approvedAt already set.`,
+      );
+    }
+    if (validated.completedAt !== null) {
+      throw new Error(
+        `Cannot persist draft workflow "${validated.id}" with completedAt already set.`,
+      );
+    }
+    if (validated.executionSettings.allowWriteActions) {
+      throw new Error(
+        `Cannot persist unapproved draft workflow "${validated.id}" with allowWriteActions enabled.`,
+      );
+    }
     for (const task of validated.tasks) {
       if (task.workflowId !== validated.id || task.projectId !== validated.projectId) {
         throw new Error(
           `Task "${task.id}" workflowId/projectId mismatch in draft "${validated.id}".`,
+        );
+      }
+      if (task.status !== 'pending') {
+        throw new Error(
+          `Cannot persist draft workflow "${validated.id}": task "${task.id}" must be in "pending" status (found "${task.status}").`,
+        );
+      }
+      if (task.writeAccessRequired && !task.requiresApproval) {
+        throw new Error(
+          `Cannot persist draft workflow "${validated.id}": write task "${task.id}" must have requiresApproval: true.`,
         );
       }
     }

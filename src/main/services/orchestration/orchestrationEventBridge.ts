@@ -71,109 +71,57 @@ function truncateToLimit(value: string, maxChars: number): { text: string; trunc
   };
 }
 
-function scrubExecutionEvent(event: NormalizedExecutionEvent): NormalizedExecutionEvent {
-  switch (event.type) {
-    case 'text_delta':
-      return {
-        ...event,
-        text: scrubSensitiveStrings(event.text),
-      };
-    case 'tool_activity':
-      return {
-        ...event,
-        summary: scrubSensitiveStrings(event.summary),
-        ...(event.filePath !== undefined && event.filePath !== null
-          ? { filePath: scrubSensitiveStrings(event.filePath) }
-          : {}),
-        ...(event.command !== undefined && event.command !== null
-          ? { command: scrubSensitiveStrings(event.command) }
-          : {}),
-      };
-    case 'warning':
-      return {
-        ...event,
-        message: scrubSensitiveStrings(event.message),
-      };
-    case 'completed':
-      return {
-        ...event,
-        summary: scrubSensitiveStrings(event.summary),
-        error: event.error ? scrubSensitiveStrings(event.error) : null,
-      };
-    default:
-      return event;
+const MAX_SCRUB_DEPTH = 12;
+const TERMINAL_WORKFLOW_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled', 'blocked']);
+
+/**
+ * Recursively clones plain objects and arrays while scrubbing every string field
+ * with scrubSensitiveStrings() without mutating the source value.
+ */
+function scrubStringsDeep<T>(value: T, depth = 0, seen?: WeakSet<object>): T {
+  if (value === null || value === undefined) {
+    return value;
   }
+  if (typeof value === 'string') {
+    return scrubSensitiveStrings(value) as unknown as T;
+  }
+  if (typeof value !== 'object' || depth > MAX_SCRUB_DEPTH) {
+    return value;
+  }
+  const obj = value as unknown as object;
+  const tracker = seen ?? new WeakSet<object>();
+  if (tracker.has(obj)) {
+    return value;
+  }
+  tracker.add(obj);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubStringsDeep(item, depth + 1, tracker)) as unknown as T;
+  }
+
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+
+  const cloned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    cloned[k] = scrubStringsDeep(v, depth + 1, tracker);
+  }
+  return cloned as T;
+}
+
+function scrubExecutionEvent(event: NormalizedExecutionEvent): NormalizedExecutionEvent {
+  return scrubStringsDeep(event);
 }
 
 function scrubWorkflowSnapshot(workflow: WorkflowRecord): WorkflowRecord {
-  return {
-    ...workflow,
-    planSummary: workflow.planSummary ? scrubSensitiveStrings(workflow.planSummary) : null,
-    finalReport: workflow.finalReport
-      ? {
-          ...workflow.finalReport,
-          summary: scrubSensitiveStrings(workflow.finalReport.summary),
-          remainingIssues: workflow.finalReport.remainingIssues.map(scrubSensitiveStrings),
-        }
-      : null,
-    history: workflow.history.map((ev) => ({
-      ...ev,
-      message: scrubSensitiveStrings(ev.message),
-    })),
-    tasks: workflow.tasks.map((task) => ({
-      ...task,
-      revisionFeedback: task.revisionFeedback ? scrubSensitiveStrings(task.revisionFeedback) : null,
-      error: task.error ? scrubSensitiveStrings(task.error) : null,
-      logs: task.logs.map((entry) => ({
-        ...entry,
-        message: scrubSensitiveStrings(entry.message),
-      })),
-      report: task.report
-        ? {
-            ...task.report,
-            summary: scrubSensitiveStrings(task.report.summary),
-            unresolvedIssues: task.report.unresolvedIssues.map(scrubSensitiveStrings),
-            evidence: task.report.evidence.map(scrubSensitiveStrings),
-            rawOutputExcerpt: scrubSensitiveStrings(task.report.rawOutputExcerpt),
-          }
-        : null,
-      evaluation: task.evaluation
-        ? {
-            ...task.evaluation,
-            summary: scrubSensitiveStrings(task.evaluation.summary),
-            revisionFeedback: task.evaluation.revisionFeedback
-              ? scrubSensitiveStrings(task.evaluation.revisionFeedback)
-              : null,
-          }
-        : null,
-    })),
-  };
+  return scrubStringsDeep(workflow);
 }
 
 function scrubRecoverySummary(summary: StartupRecoverySummary): StartupRecoverySummary {
-  return {
-    ...summary,
-    resumedWorkflowIds: [...summary.resumedWorkflowIds],
-    reports: summary.reports.map((r) => ({
-      ...r,
-      summary: scrubSensitiveStrings(r.summary),
-      taskActions: r.taskActions.map((a) => ({
-        ...a,
-        reason: scrubSensitiveStrings(a.reason),
-      })),
-    })),
-    ...(summary.skippedCorruptFiles
-      ? {
-          skippedCorruptFiles: summary.skippedCorruptFiles.map((f) => ({
-            ...f,
-            message: scrubSensitiveStrings(f.message),
-          })),
-        }
-      : {}),
-    ...(summary.warnings
-      ? { warnings: summary.warnings.map((w) => scrubSensitiveStrings(w)) }
-      : {}),
-  };
+  return scrubStringsDeep(summary);
 }
 
 /**
@@ -200,6 +148,8 @@ export class OrchestrationEventBridge {
   private readonly pendingWorkflowSnapshots = new Map<string, WorkflowRecord>();
   private readonly workflowTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly executionBuffers = new Map<string, ExecutionBufferEntry>();
+  private readonly ownedActivityKeysByWorkflow = new Map<string, Set<string>>();
+  private readonly settledWorkflows = new Set<string>();
 
   private lastRecoverySummary: StartupRecoverySummary | null = null;
   private disposed = false;
@@ -257,6 +207,20 @@ export class OrchestrationEventBridge {
     }
 
     this.trackWorkflowProject(workflow.id, workflow.projectId);
+    if (TERMINAL_WORKFLOW_STATUSES.has(workflow.status)) {
+      this.markWorkflowSettled(workflow.id);
+      this.removeWorkflowTaskActivity(workflow.id);
+    } else {
+      if (workflow.status === 'running') {
+        this.settledWorkflows.delete(workflow.id);
+      }
+      for (const task of workflow.tasks) {
+        if (TERMINAL_TASK_STATUSES.has(task.status)) {
+          this.removeWorkflowTaskActivity(workflow.id, task.id);
+        }
+      }
+    }
+
     const nextSig = buildStatusSignature(workflow);
     const prevSig = this.lastStatusSignatures.get(workflow.id);
     const statusChanged = prevSig !== nextSig;
@@ -289,6 +253,8 @@ export class OrchestrationEventBridge {
     if (this.disposed) {
       return;
     }
+    this.markWorkflowSettled(workflow.id);
+    this.removeWorkflowTaskActivity(workflow.id);
     this.clearWorkflowTimer(workflow.id);
     this.pendingWorkflowSnapshots.delete(workflow.id);
     this.lastStatusSignatures.set(workflow.id, buildStatusSignature(workflow));
@@ -380,6 +346,12 @@ export class OrchestrationEventBridge {
       }
     }
     this.executionBuffers.clear();
+
+    for (const workflowId of Array.from(this.ownedActivityKeysByWorkflow.keys())) {
+      this.removeWorkflowTaskActivity(workflowId);
+    }
+    this.ownedActivityKeysByWorkflow.clear();
+    this.settledWorkflows.clear();
 
     this.workflowListeners.clear();
     this.executionBatchListeners.clear();
@@ -516,13 +488,67 @@ export class OrchestrationEventBridge {
     }
   }
 
+  private markWorkflowSettled(workflowId: string): void {
+    this.settledWorkflows.add(workflowId);
+    if (this.settledWorkflows.size > this.maxTrackedWorkflows) {
+      const oldest = this.settledWorkflows.values().next().value;
+      if (oldest !== undefined && oldest !== workflowId) {
+        this.settledWorkflows.delete(oldest);
+      }
+    }
+  }
+
+  private removeWorkflowTaskActivity(workflowId: string, taskId?: string): void {
+    const owned = this.ownedActivityKeysByWorkflow.get(workflowId);
+    if (!owned || owned.size === 0) {
+      if (!taskId) {
+        this.ownedActivityKeysByWorkflow.delete(workflowId);
+      }
+      return;
+    }
+    if (taskId === undefined) {
+      for (const key of owned) {
+        this.deps.agentActivityService?.removeActivity(key);
+      }
+      this.ownedActivityKeysByWorkflow.delete(workflowId);
+      return;
+    }
+    const suffix = `::${workflowId}::${taskId}`;
+    for (const key of Array.from(owned)) {
+      if (key.endsWith(suffix)) {
+        this.deps.agentActivityService?.removeActivity(key);
+        owned.delete(key);
+      }
+    }
+    if (owned.size === 0) {
+      this.ownedActivityKeysByWorkflow.delete(workflowId);
+    }
+  }
+
   private syncActivity(projectId: string | null, event: NormalizedExecutionEvent): void {
-    if (!this.deps.agentActivityService || !projectId) {
+    if (
+      this.disposed ||
+      !this.deps.agentActivityService ||
+      !projectId ||
+      this.settledWorkflows.has(event.workflowId)
+    ) {
       return;
     }
 
-    const sourceKey = `${projectId}::${event.providerId}::task::${event.taskId}`;
+    const sourceKey = `${projectId}::${event.providerId}::${event.workflowId}::${event.taskId}`;
+
+    if (event.type === 'completed') {
+      this.removeWorkflowTaskActivity(event.workflowId, event.taskId);
+      return;
+    }
+
     if (event.type === 'session_started') {
+      let owned = this.ownedActivityKeysByWorkflow.get(event.workflowId);
+      if (!owned) {
+        owned = new Set<string>();
+        this.ownedActivityKeysByWorkflow.set(event.workflowId, owned);
+      }
+      owned.add(sourceKey);
       this.deps.agentActivityService.recordActivity({
         sourceKey,
         projectId,
@@ -537,6 +563,12 @@ export class OrchestrationEventBridge {
     }
 
     if (event.type === 'tool_activity') {
+      let owned = this.ownedActivityKeysByWorkflow.get(event.workflowId);
+      if (!owned) {
+        owned = new Set<string>();
+        this.ownedActivityKeysByWorkflow.set(event.workflowId, owned);
+      }
+      owned.add(sourceKey);
       this.deps.agentActivityService.recordActivity({
         sourceKey,
         projectId,
@@ -546,25 +578,6 @@ export class OrchestrationEventBridge {
         taskSummary: event.summary,
         status: 'working',
         detail: event.filePath ?? event.command ?? event.toolName,
-      });
-      return;
-    }
-
-    if (event.type === 'completed') {
-      this.deps.agentActivityService.recordActivity({
-        sourceKey,
-        projectId,
-        providerId: event.providerId,
-        displayName: event.providerId,
-        roleLabel: `Task ${event.taskId}`,
-        taskSummary: event.summary || `Task ${event.status}`,
-        status:
-          event.status === 'completed'
-            ? 'completed'
-            : event.status === 'cancelled'
-              ? 'waiting'
-              : 'error',
-        detail: event.error,
       });
     }
   }

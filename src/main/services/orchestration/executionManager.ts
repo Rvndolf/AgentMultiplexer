@@ -91,6 +91,7 @@ function defaultSpawnProcess(
 export class ExecutionManager implements TaskDispatcher {
   private readonly logger = new AppLogger('orchestration:execution');
   private readonly activeRuns = new Map<string, ActiveExecutionRun>();
+  private readonly pendingPersistenceOps = new Set<Promise<void>>();
   private readonly spawnProcess: HeadlessSpawnFn;
   private readonly processOps: ExecutionProcessLifecycleOps;
   private readonly platform: NodeJS.Platform;
@@ -112,6 +113,44 @@ export class ExecutionManager implements TaskDispatcher {
 
   listActiveRuns(): HeadlessExecutionRunSummary[] {
     return Array.from(this.activeRuns.values()).map((entry) => ({ ...entry.summary }));
+  }
+
+  async drainPendingPersistence(
+    timeoutMs = 500,
+  ): Promise<{ drained: boolean; pendingCount: number }> {
+    const budgetMs = Math.max(0, timeoutMs);
+    const deadline = Date.now() + budgetMs;
+
+    while (this.pendingPersistenceOps.size > 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { drained: false, pendingCount: this.pendingPersistenceOps.size };
+      }
+      const snapshot = Array.from(this.pendingPersistenceOps);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          Promise.allSettled(snapshot),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, remainingMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) {
+          clearTimeout(timer);
+        }
+      }
+      if (timedOut) {
+        return { drained: this.pendingPersistenceOps.size === 0, pendingCount: this.pendingPersistenceOps.size };
+      }
+    }
+
+    return { drained: true, pendingCount: 0 };
   }
 
   async cancelRun(workflowId: string, taskId: string): Promise<void> {
@@ -717,7 +756,15 @@ export class ExecutionManager implements TaskDispatcher {
 
     const pendingPersistenceOps: Array<Promise<void>> = [];
     const trackPersistence = (op: Promise<unknown>): void => {
-      pendingPersistenceOps.push(op.then(() => undefined, () => undefined));
+      const tracked = op.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.pendingPersistenceOps.add(tracked);
+      void tracked.finally(() => {
+        this.pendingPersistenceOps.delete(tracked);
+      });
+      pendingPersistenceOps.push(tracked);
     };
 
     if (this.deps.workflowManager) {

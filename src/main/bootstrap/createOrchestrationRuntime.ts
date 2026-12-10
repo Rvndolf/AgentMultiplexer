@@ -51,9 +51,17 @@ export interface OrchestrationRuntimeDependencies {
   executionBatchMs?: number;
 }
 
+export type RuntimeLifecycleState = 'idle' | 'initializing' | 'ready' | 'disposing' | 'disposed';
+
 export interface OrchestrationInitializeResult {
   recoverySummary: StartupRecoverySummary;
   recoveryError: string | null;
+}
+
+export interface OrchestrationDisposeResult {
+  persistenceDrained: boolean;
+  timedOut: boolean;
+  pendingPersistenceCount: number;
 }
 
 export interface OrchestrationRuntime {
@@ -70,8 +78,12 @@ export interface OrchestrationRuntime {
   readonly orchestratorService: OrchestratorService;
   readonly recoveryService: RecoveryService;
   readonly eventBridge: OrchestrationEventBridge;
+  getState(): RuntimeLifecycleState;
   initialize(): Promise<OrchestrationInitializeResult>;
-  disposeAsync(graceMs?: number): Promise<void>;
+  disposeAsync(
+    graceMs?: number,
+    options?: { persistenceDrainMs?: number },
+  ): Promise<OrchestrationDisposeResult>;
 }
 
 /**
@@ -163,63 +175,124 @@ export function createOrchestrationRuntime(
     orchestratorService,
   });
 
+  let state: RuntimeLifecycleState = 'idle';
+  let cachedInitResult: OrchestrationInitializeResult | null = null;
   let initializePromise: Promise<OrchestrationInitializeResult> | null = null;
-  let disposePromise: Promise<void> | null = null;
+  let disposePromise: Promise<OrchestrationDisposeResult> | null = null;
+
+  const abortedRecoveryResult = (): OrchestrationInitializeResult => ({
+    recoverySummary: {
+      scannedWorkflows: 0,
+      reconciledWorkflows: 0,
+      resumedWorkflowIds: [],
+      reports: [],
+    },
+    recoveryError: 'Orchestration runtime is disposing or disposed.',
+  });
+
+  const isDisposingOrDisposed = (): boolean =>
+    state === 'disposing' ||
+    state === 'disposed' ||
+    disposePromise !== null ||
+    orchestratorService.isShuttingDown;
 
   const initialize = async (): Promise<OrchestrationInitializeResult> => {
+    if (state === 'ready' && cachedInitResult) {
+      return cachedInitResult;
+    }
+    if (isDisposingOrDisposed()) {
+      return abortedRecoveryResult();
+    }
     if (initializePromise) {
       return initializePromise;
     }
 
-    initializePromise = (async () => {
-      await roleRegistry.load();
-      const prefs = await deps.preferencesService.get();
-      const autoResumeWorkflows = prefs.orchestration?.autoResumeWorkflows ?? false;
-
+    state = 'initializing';
+    let promise: Promise<OrchestrationInitializeResult> | null = null;
+    promise = (async (): Promise<OrchestrationInitializeResult> => {
       try {
-        const recoverySummary = await recoveryService.reconcileOnStartup({
-          autoResumeWorkflows,
-        });
-        eventBridge.publishRecoverySummary(recoverySummary);
-        logger.info('Orchestration runtime initialized', {
-          scannedWorkflows: recoverySummary.scannedWorkflows,
-          reconciledWorkflows: recoverySummary.reconciledWorkflows,
-          resumedWorkflows: recoverySummary.resumedWorkflowIds.length,
-          skippedFiles: recoverySummary.skippedCorruptFiles?.length ?? 0,
-          autoResumeWorkflows,
-        });
-        return { recoverySummary, recoveryError: null };
+        await roleRegistry.load();
+        if (isDisposingOrDisposed()) {
+          return abortedRecoveryResult();
+        }
+
+        const prefs = await deps.preferencesService.get();
+        if (isDisposingOrDisposed()) {
+          return abortedRecoveryResult();
+        }
+
+        const autoResumeWorkflows = prefs.orchestration?.autoResumeWorkflows ?? false;
+        let result: OrchestrationInitializeResult;
+        try {
+          const recoverySummary = await recoveryService.reconcileOnStartup({
+            autoResumeWorkflows,
+          });
+          if (isDisposingOrDisposed()) {
+            return abortedRecoveryResult();
+          }
+          eventBridge.publishRecoverySummary(recoverySummary);
+          logger.info('Orchestration runtime initialized', {
+            scannedWorkflows: recoverySummary.scannedWorkflows,
+            reconciledWorkflows: recoverySummary.reconciledWorkflows,
+            resumedWorkflows: recoverySummary.resumedWorkflowIds.length,
+            skippedFiles: recoverySummary.skippedCorruptFiles?.length ?? 0,
+            autoResumeWorkflows,
+          });
+          result = { recoverySummary, recoveryError: null };
+        } catch (error) {
+          const safeMessage = scrubSensitiveStrings(
+            error instanceof Error ? error.message : String(error),
+          );
+          logger.warn('Startup workflow recovery failed; continuing application startup safely', {
+            error: safeMessage,
+          });
+          const fallbackSummary: StartupRecoverySummary = {
+            scannedWorkflows: 0,
+            reconciledWorkflows: 0,
+            resumedWorkflowIds: [],
+            reports: [],
+            warnings: [`Startup workflow recovery failed: ${safeMessage}`],
+          };
+          if (!isDisposingOrDisposed()) {
+            eventBridge.publishRecoverySummary(fallbackSummary);
+          }
+          result = { recoverySummary: fallbackSummary, recoveryError: safeMessage };
+        }
+
+        if (!isDisposingOrDisposed()) {
+          cachedInitResult = result;
+          state = 'ready';
+        }
+        return result;
       } catch (error) {
-        const safeMessage = scrubSensitiveStrings(
-          error instanceof Error ? error.message : String(error),
-        );
-        logger.warn('Startup workflow recovery failed; continuing application startup safely', {
-          error: safeMessage,
-        });
-        const fallbackSummary: StartupRecoverySummary = {
-          scannedWorkflows: 0,
-          reconciledWorkflows: 0,
-          resumedWorkflowIds: [],
-          reports: [],
-          warnings: [`Startup workflow recovery failed: ${safeMessage}`],
-        };
-        eventBridge.publishRecoverySummary(fallbackSummary);
-        return { recoverySummary: fallbackSummary, recoveryError: safeMessage };
+        if (state === 'initializing') {
+          state = 'idle';
+        }
+        throw error;
+      } finally {
+        if (initializePromise === promise) {
+          initializePromise = null;
+        }
       }
     })();
 
-    return initializePromise;
+    initializePromise = promise;
+    return promise;
   };
 
   const disposeAsync = async (
     graceMs = deps.gracePeriodMs ?? DEFAULT_EXECUTION_GRACE_MS,
-  ): Promise<void> => {
+    options: { persistenceDrainMs?: number } = {},
+  ): Promise<OrchestrationDisposeResult> => {
     if (disposePromise) {
       return disposePromise;
     }
 
-    disposePromise = (async () => {
-      orchestratorService.beginShutdown();
+    state = 'disposing';
+    disposePromise = (async (): Promise<OrchestrationDisposeResult> => {
+      // Stop new scheduling/dispatch/timers first without preempting ExecutionManager's graceMs.
+      orchestratorService.beginShutdown({ abortControllers: false });
+
       try {
         await executionManager.disposeAllAsync(graceMs);
       } catch (error) {
@@ -227,9 +300,35 @@ export function createOrchestrationRuntime(
           error: error instanceof Error ? error.message : String(error),
         });
       }
+
       orchestratorService.disposeAll();
+
+      const drainBudgetMs =
+        options.persistenceDrainMs ?? Math.min(Math.max(graceMs, 100), 1000);
+      const drainDeadline = Date.now() + drainBudgetMs;
+      const execDrain = await executionManager.drainPendingPersistence(drainBudgetMs);
+      const remainingDrainMs = Math.max(0, drainDeadline - Date.now());
+      const wfDrain = await workflowManager.drainPendingWrites(remainingDrainMs);
+      const pendingPersistenceCount = execDrain.pendingCount + wfDrain.pendingCount;
+      const persistenceDrained = execDrain.drained && wfDrain.drained;
+      const timedOut = !persistenceDrained;
+
+      if (timedOut) {
+        logger.warn('Shutdown persistence drain deadline expired before all writes settled', {
+          drainBudgetMs,
+          pendingPersistenceCount,
+        });
+      }
+
       eventBridge.dispose();
       credentialVault.dispose();
+      state = 'disposed';
+
+      return {
+        persistenceDrained,
+        timedOut,
+        pendingPersistenceCount,
+      };
     })();
 
     return disposePromise;
@@ -249,6 +348,7 @@ export function createOrchestrationRuntime(
     orchestratorService,
     recoveryService,
     eventBridge,
+    getState: () => state,
     initialize,
     disposeAsync,
   };
