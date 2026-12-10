@@ -211,9 +211,13 @@ export class RecoveryService {
         this.deps.orchestratorService
       ) {
         try {
-          await this.deps.orchestratorService.resumeRecoveredWorkflow(reconciledWf.id);
-          report.resumed = true;
-          resumedWorkflowIds.push(reconciledWf.id);
+          const resumedWf = await this.deps.orchestratorService.resumeRecoveredWorkflow(
+            reconciledWf.id,
+          );
+          if (resumedWf.status === 'running') {
+            report.resumed = true;
+            resumedWorkflowIds.push(reconciledWf.id);
+          }
         } catch (error) {
           this.logger.warn('Failed to auto-resume recovered workflow', {
             workflowId: reconciledWf.id,

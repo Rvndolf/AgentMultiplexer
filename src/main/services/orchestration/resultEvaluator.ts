@@ -190,8 +190,9 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       }
     }
 
-    // 3. Always run deterministic plain-string checks when structuredCriteria is empty
-    if (structured.length === 0) {
+    // 3. Always run deterministic plain-string checks when no required structured criteria replace them
+    const hasRequiredStructured = structured.some((c) => c.required);
+    if (!hasRequiredStructured) {
       for (const textCriterion of context.task.acceptanceCriteria) {
         const check = this.evaluatePlainStringCriterion(textCriterion, report);
         criteriaResults.push(check);
@@ -206,7 +207,7 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       Boolean(this.deps.coordinatorAgentService) &&
       missingEvidence.length === 0 &&
       (semanticCustomCriteria.length > 0 ||
-        (structured.length === 0 && context.task.acceptanceCriteria.length > 0));
+        (!hasRequiredStructured && context.task.acceptanceCriteria.length > 0));
 
     let outcomeClass: EvaluationOutcomeClass = 'accepted';
     let evaluatedBy: CoordinatorProviderId | 'deterministic' = 'deterministic';
@@ -309,11 +310,30 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
           (c.criterionId != null && optionalStructuredIds.has(c.criterionId)) ||
           optionalStructuredDescriptions.has(c.criterion.toLowerCase());
 
+        // M4.1-03: Every required custom criterion must be explicitly represented in mergedCriteria
+        for (const requiredCustom of semanticCustomCriteria.filter((c) => c.required)) {
+          const matched = mergedCriteria.find(
+            (item) =>
+              (item.criterionId != null && item.criterionId === requiredCustom.id) ||
+              item.criterion.trim().toLowerCase() ===
+                requiredCustom.description.trim().toLowerCase(),
+          );
+          if (!matched) {
+            mergedCriteria.push({
+              criterionId: requiredCustom.id,
+              criterion: requiredCustom.description,
+              met: false,
+              status: 'inconclusive',
+              evidence: 'Coordinator omitted this required custom criterion from evaluation results.',
+            });
+          }
+        }
+
         const unmetRequired = mergedCriteria.filter(
           (c) => !c.met && !isOptionalCriterion(c),
         );
         const hasDeclaredCriteria =
-          context.task.acceptanceCriteria.length > 0 || structured.some((c) => c.required);
+          context.task.acceptanceCriteria.length > 0 || hasRequiredStructured;
 
         // Coordinator can downgrade, never override deterministic failures or approve with unmet/empty criteria
         if (
@@ -391,7 +411,7 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
 
         const requiresSemanticEval =
           semanticCustomCriteria.some((c) => c.required) ||
-          (structured.length === 0 && context.task.acceptanceCriteria.length > 0);
+          (!hasRequiredStructured && context.task.acceptanceCriteria.length > 0);
         if (requiresSemanticEval) {
           return this.buildResult({
             taskId: context.task.id,
@@ -631,6 +651,40 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
     };
   }
 
+  private async resolvePathViaExistingAncestor(targetPath: string): Promise<string | null> {
+    try {
+      return await fs.realpath(targetPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return null;
+      }
+    }
+
+    const trailing: string[] = [];
+    let current = path.resolve(targetPath);
+    while (true) {
+      const base = path.basename(current);
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return null;
+      }
+      if (!base || base === '.' || base === '..' || base.includes('\0')) {
+        return null;
+      }
+      trailing.push(base);
+      current = parent;
+
+      try {
+        const realAncestor = await fs.realpath(current);
+        return path.join(realAncestor, ...trailing.reverse());
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return null;
+        }
+      }
+    }
+  }
+
   private async normalizeReportedPathToRelative(
     projectRootPath: string,
     realRoot: string,
@@ -647,13 +701,8 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       /^[a-zA-Z]:/.test(trimmed)
     ) {
       const candidate = path.resolve(trimmed);
-      let resolvedTarget = candidate;
-      try {
-        resolvedTarget = await fs.realpath(candidate);
-      } catch {
-        // File may not exist; still verify lexical containment
-      }
-      if (!isPathInsideRoot(realRoot, resolvedTarget, this.platform)) {
+      const resolvedTarget = await this.resolvePathViaExistingAncestor(candidate);
+      if (!resolvedTarget || !isPathInsideRoot(realRoot, resolvedTarget, this.platform)) {
         return null;
       }
       return normalizePosixRelPath(path.relative(realRoot, resolvedTarget));
@@ -696,19 +745,20 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       };
     }
 
-    // If the target exists on disk, verify its realpath does not escape via symlink
-    try {
-      const realTarget = await fs.realpath(candidate);
-      if (!isPathInsideRoot(realRoot, realTarget, this.platform)) {
-        return {
-          ok: false,
-          reason: `Target path "${relativeTarget}" resolves via symlink outside project root.`,
-        };
-      }
-      return { ok: true, absPath: realTarget, realRoot };
-    } catch {
-      return { ok: true, absPath: candidate, realRoot };
+    const realTarget = await this.resolvePathViaExistingAncestor(candidate);
+    if (!realTarget) {
+      return {
+        ok: false,
+        reason: `Target path "${relativeTarget}" could not be safely resolved.`,
+      };
     }
+    if (!isPathInsideRoot(realRoot, realTarget, this.platform)) {
+      return {
+        ok: false,
+        reason: `Target path "${relativeTarget}" resolves via symlink outside project root.`,
+      };
+    }
+    return { ok: true, absPath: realTarget, realRoot };
   }
 
   private buildRevisionFeedback(
