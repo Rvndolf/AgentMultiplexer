@@ -566,7 +566,7 @@ describe('Phase 4 Milestone 4 Stage D — Persisted Workflow Recovery After Rest
     await workflowManager.transitionTaskStatus(wf.id, 't1', 'assigned');
 
     const restarted = await createRestartableEnv(dir);
-    const listAllSpy = vi.spyOn(restarted.workflowManager, 'listAll');
+    const listAllSpy = vi.spyOn(restarted.workflowManager, 'listAllWithDiagnostics');
 
     // Simulate transient error first -> must reject and clear inFlightReconcile
     listAllSpy.mockRejectedValueOnce(new Error('Disk temporarily unavailable'));

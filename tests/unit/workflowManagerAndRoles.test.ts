@@ -578,13 +578,14 @@ describe('RoleRegistry & WorkflowManager', () => {
     expect(migrated[0]?.id).toBe(validWfId);
     expect(migrated[0]?.schemaVersion).toBe(2);
 
-    const filesInDir = await fs.readdir(workflowsDir);
-    const quarantineFiles = filesInDir.filter((f) =>
+    const quarantineDir = path.join(workflowsDir, 'quarantine');
+    const filesInQuarantine = await fs.readdir(quarantineDir);
+    const quarantineFiles = filesInQuarantine.filter((f) =>
       f.startsWith(`${mixedProjectId}.json.v1.quarantine.`),
     );
     expect(quarantineFiles).toHaveLength(1);
     const quarantineContent = JSON.parse(
-      await fs.readFile(path.join(workflowsDir, quarantineFiles[0]!), 'utf8'),
+      await fs.readFile(path.join(quarantineDir, quarantineFiles[0]!), 'utf8'),
     ) as { quarantinedItems: Array<{ id: string }> };
     expect(quarantineContent.quarantinedItems[0]?.id).toBe('corrupt-id');
 

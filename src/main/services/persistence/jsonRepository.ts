@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { z } from 'zod';
@@ -20,6 +21,11 @@ export interface JsonStorageRepositoryOptions {
    * JSON parsing, schema validation, or migration fails.
    */
   preserveOnError?: boolean;
+  /**
+   * Directory where quarantined legacy records are written during partial
+   * migrations. Defaults to a `quarantine` subdirectory beside the file.
+   */
+  quarantineDir?: string;
 }
 
 export class UnsupportedSchemaVersionError extends Error {
@@ -75,6 +81,7 @@ function isMigrationOutcome<T>(value: unknown): value is JsonMigrationOutcome<T>
 export class JsonStorageRepository<T> implements StorageRepository<T> {
   private readonly logger = new AppLogger('persistence:json');
   private readonly preserveOnError: boolean;
+  private readonly quarantineDir: string;
 
   constructor(
     private readonly filePath: string,
@@ -88,6 +95,8 @@ export class JsonStorageRepository<T> implements StorageRepository<T> {
     options: JsonStorageRepositoryOptions = {},
   ) {
     this.preserveOnError = options.preserveOnError ?? false;
+    this.quarantineDir =
+      options.quarantineDir ?? path.join(path.dirname(this.filePath), 'quarantine');
   }
 
   private async writeQuarantineFile(
@@ -97,14 +106,19 @@ export class JsonStorageRepository<T> implements StorageRepository<T> {
     if (quarantinedItems.length === 0) {
       return;
     }
-    const quarantinePath = `${this.filePath}.v${fromVersion}.quarantine.${Date.now()}.json`;
-    const tempPath = `${quarantinePath}.${process.pid}.${Date.now()}.tmp`;
+    const uniqueSuffix = `${Date.now()}.${crypto.randomUUID().slice(0, 8)}`;
+    const baseName = path.basename(this.filePath);
+    const quarantinePath = path.join(
+      this.quarantineDir,
+      `${baseName}.v${fromVersion}.quarantine.${uniqueSuffix}.json`,
+    );
+    const tempPath = `${quarantinePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     const payload = {
       schemaVersion: fromVersion,
       quarantinedAt: new Date().toISOString(),
       quarantinedItems,
     };
-    await fs.mkdir(path.dirname(quarantinePath), { recursive: true });
+    await fs.mkdir(this.quarantineDir, { recursive: true });
     await fs.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
     await fs.rename(tempPath, quarantinePath);
     this.logger.warn('Quarantined invalid legacy records during migration', {
@@ -270,7 +284,7 @@ export class JsonStorageRepository<T> implements StorageRepository<T> {
       data: validated,
     };
 
-    const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
     await fs.writeFile(tempPath, serialized, 'utf8');
     await fs.rename(tempPath, this.filePath);

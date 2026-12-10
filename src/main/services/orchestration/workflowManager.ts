@@ -9,6 +9,7 @@ import type {
   GeneratedPlanTaskInput,
   OrchestratedTask,
   ProviderId,
+  SkippedProjectWorkflowFile,
   TaskBlockedReasonKind,
   TaskEvaluationRecord,
   TaskExecutionLogEntry,
@@ -16,14 +17,20 @@ import type {
   WorkflowEvent,
   WorkflowEventType,
   WorkflowExecutionSettings,
+  WorkflowFileLoadFailureKind,
   WorkflowFinalReport,
   WorkflowRecord,
   WorkflowRecoveryReport,
   WorkflowStatus,
   WorkflowTaskStatus,
 } from '@shared/types';
-import { AppLogger } from '../logging/logger';
-import { JsonStorageRepository } from '../persistence/jsonRepository';
+import { AppLogger, scrubSensitiveStrings } from '../logging/logger';
+import {
+  JsonStorageRepository,
+  PersistenceCorruptFileError,
+  PersistenceMigrationError,
+  UnsupportedSchemaVersionError,
+} from '../persistence/jsonRepository';
 import {
   CURRENT_WORKFLOW_SCHEMA_VERSION,
   agentReportSchema,
@@ -126,12 +133,52 @@ export class WorkflowManager {
     return path.join(this.deps.storageDir, 'workflows');
   }
 
+  private quarantineDir(): string {
+    return path.join(this.workflowsDir(), 'quarantine');
+  }
+
   private normalizeProjectKey(projectId: string): string {
     const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '');
     if (!safeId) {
       throw new Error(`Invalid projectId: "${projectId}"`);
     }
     return safeId;
+  }
+
+  private isLegitimateWorkflowFileName(entryName: string): boolean {
+    if (
+      !entryName.endsWith('.json') ||
+      entryName.startsWith('.') ||
+      entryName.includes('.quarantine.') ||
+      entryName.includes('.tmp')
+    ) {
+      return false;
+    }
+    const stem = entryName.slice(0, -'.json'.length);
+    return /^[a-zA-Z0-9_-]+$/.test(stem);
+  }
+
+  private async listProjectWorkflowFileNames(): Promise<string[]> {
+    const entries = await fs
+      .readdir(this.workflowsDir(), { withFileTypes: true })
+      .catch(() => []);
+    return entries
+      .filter((entry) => entry.isFile() && this.isLegitimateWorkflowFileName(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+  }
+
+  private classifyLoadError(error: unknown): WorkflowFileLoadFailureKind {
+    if (error instanceof UnsupportedSchemaVersionError) {
+      return 'unsupported_schema_version';
+    }
+    if (error instanceof PersistenceMigrationError) {
+      return 'migration_failed';
+    }
+    if (error instanceof PersistenceCorruptFileError) {
+      return 'corrupt_file';
+    }
+    return 'read_error';
   }
 
   private getRepository(projectId: string): JsonStorageRepository<WorkflowRecord[]> {
@@ -147,7 +194,7 @@ export class WorkflowManager {
       () => [],
       CURRENT_WORKFLOW_SCHEMA_VERSION,
       migrateWorkflowListWithQuarantine,
-      { preserveOnError: true },
+      { preserveOnError: true, quarantineDir: this.quarantineDir() },
     );
     this.repos.set(safeId, repo);
     return repo;
@@ -209,20 +256,29 @@ export class WorkflowManager {
       return indexed;
     }
 
-    const entries = await fs.readdir(this.workflowsDir()).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) {
-        continue;
-      }
+    const projectFiles = await this.listProjectWorkflowFileNames();
+    for (const entry of projectFiles) {
       const safeProjectId = entry.slice(0, -'.json'.length);
-      const list = await this.withProjectLock(safeProjectId, () =>
-        this.getRepository(safeProjectId).load(),
-      );
-      for (const wf of list) {
-        this.workflowProjectIndex.set(wf.id, wf.projectId);
-        if (wf.id === workflowId) {
-          return wf.projectId;
+      try {
+        const list = await this.withProjectLock(safeProjectId, () =>
+          this.getRepository(safeProjectId).load(),
+        );
+        for (const wf of list) {
+          this.workflowProjectIndex.set(wf.id, wf.projectId);
+          if (wf.id === workflowId) {
+            return wf.projectId;
+          }
         }
+      } catch (error) {
+        const message = scrubSensitiveStrings(
+          error instanceof Error ? error.message : String(error),
+        );
+        this.logger.warn('Skipped unreadable project workflow file during workflow lookup', {
+          fileName: entry,
+          projectId: safeProjectId,
+          failureKind: this.classifyLoadError(error),
+          error: message,
+        });
       }
     }
     return null;
@@ -322,19 +378,45 @@ export class WorkflowManager {
     });
   }
 
-  async listAll(): Promise<WorkflowRecord[]> {
-    const entries = await fs.readdir(this.workflowsDir()).catch(() => []);
-    const projectFiles = entries.filter((entry) => entry.endsWith('.json')).sort();
-    const results: WorkflowRecord[] = [];
+  async listAllWithDiagnostics(): Promise<{
+    workflows: WorkflowRecord[];
+    skippedFiles: SkippedProjectWorkflowFile[];
+  }> {
+    const projectFiles = await this.listProjectWorkflowFileNames();
+    const workflows: WorkflowRecord[] = [];
+    const skippedFiles: SkippedProjectWorkflowFile[] = [];
+
     for (const entry of projectFiles) {
       const safeProjectId = entry.slice(0, -'.json'.length);
-      if (!safeProjectId) {
-        continue;
+      try {
+        const list = await this.listByProject(safeProjectId);
+        workflows.push(...list);
+      } catch (error) {
+        const failureKind = this.classifyLoadError(error);
+        const message = scrubSensitiveStrings(
+          error instanceof Error ? error.message : String(error),
+        ).slice(0, 500);
+        this.logger.warn('Skipped unreadable project workflow file during cross-project scan', {
+          fileName: entry,
+          projectId: safeProjectId,
+          failureKind,
+          error: message,
+        });
+        skippedFiles.push({
+          projectId: safeProjectId,
+          fileName: entry,
+          failureKind,
+          message,
+        });
       }
-      const list = await this.listByProject(safeProjectId);
-      results.push(...list);
     }
-    return results;
+
+    return { workflows, skippedFiles };
+  }
+
+  async listAll(): Promise<WorkflowRecord[]> {
+    const { workflows } = await this.listAllWithDiagnostics();
+    return workflows;
   }
 
   async get(projectId: string, workflowId: string): Promise<WorkflowRecord | null> {

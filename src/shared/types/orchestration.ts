@@ -128,11 +128,26 @@ export interface WorkflowRecoveryReport {
   recoveredAt: string;
 }
 
+export type WorkflowFileLoadFailureKind =
+  | 'corrupt_file'
+  | 'migration_failed'
+  | 'unsupported_schema_version'
+  | 'read_error';
+
+export interface SkippedProjectWorkflowFile {
+  projectId: string;
+  fileName: string;
+  failureKind: WorkflowFileLoadFailureKind;
+  message: string;
+}
+
 export interface StartupRecoverySummary {
   scannedWorkflows: number;
   reconciledWorkflows: number;
   resumedWorkflowIds: string[];
   reports: WorkflowRecoveryReport[];
+  skippedCorruptFiles?: SkippedProjectWorkflowFile[];
+  warnings?: string[];
 }
 
 export interface TaskEvaluationCriterionResult {

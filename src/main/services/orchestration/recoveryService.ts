@@ -164,7 +164,11 @@ export class RecoveryService {
       ...policyOverride,
     };
 
-    const allWorkflows = await this.deps.workflowManager.listAll();
+    const { workflows: allWorkflows, skippedFiles } =
+      await this.deps.workflowManager.listAllWithDiagnostics();
+    const warnings = skippedFiles.map(
+      (f) => `Skipped unreadable project workflow file "${f.fileName}" (${f.failureKind}): ${f.message}`,
+    );
     const reports: WorkflowRecoveryReport[] = [];
     const resumedWorkflowIds: string[] = [];
     let reconciledWorkflows = 0;
@@ -226,6 +230,8 @@ export class RecoveryService {
       reconciledWorkflows,
       resumedWorkflowIds,
       reports,
+      ...(skippedFiles.length > 0 ? { skippedCorruptFiles: skippedFiles } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
