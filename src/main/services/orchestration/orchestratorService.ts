@@ -9,6 +9,7 @@ import type {
   TaskPriority,
   WorkflowFinalReport,
   WorkflowRecord,
+  WorkflowRoutingPreview,
   WorkflowTaskStatus,
 } from '@shared/types';
 import type { AccountManager } from '../agent/accountManager';
@@ -241,6 +242,50 @@ export class OrchestratorService {
       await this.scheduleWorkflow(workflowId);
     }
     return this.deps.workflowManager.getOrThrow(workflowId);
+  }
+
+  async previewWorkflowRouting(
+    projectId: string,
+    workflowId: string,
+  ): Promise<WorkflowRoutingPreview> {
+    const project = await this.deps.projectWorkspaceService.getProjectOrThrow(projectId);
+    const workflow = await this.deps.workflowManager.get(project.id, workflowId);
+    if (!workflow) {
+      throw new Error(`Workflow "${workflowId}" not found for project "${project.id}".`);
+    }
+
+    const slots = await this.deps.agentEnvironmentManager.ensureProjectEnvironments(project);
+    const accountIdsByProvider = await this.resolveAccountIdsByProvider(slots);
+    const candidates = TaskRouter.buildCandidatesFromEnvironments(
+      slots,
+      this.deps.providerRegistry,
+      this.activeProviderCounts,
+      accountIdsByProvider,
+    );
+
+    const tasks = workflow.tasks.map((task) => {
+      const role =
+        this.deps.roleRegistry.get(task.roleId) ??
+        this.deps.roleRegistry.getOrThrow('developer');
+      const decision = this.deps.taskRouter.routeTask(task, role, candidates);
+      return {
+        taskId: task.id,
+        roleId: task.roleId,
+        writeAccessRequired: task.writeAccessRequired,
+        routed: decision.routed,
+        providerId: decision.providerId,
+        accountId: decision.accountId,
+        reason: decision.reason,
+        considered: decision.considered,
+      };
+    });
+
+    return {
+      workflowId: workflow.id,
+      projectId: workflow.projectId,
+      generatedAt: new Date().toISOString(),
+      tasks,
+    };
   }
 
   private countInFlightForWorkflow(workflowId: string): number {

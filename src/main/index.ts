@@ -179,6 +179,7 @@ async function bootstrap(): Promise<void> {
     agentEnvironmentManager,
     agentActivityService,
     chatSessionService,
+    orchestrationRuntime,
     onProjectRemoved: async (projectId) => {
       await orchestrationRuntime?.orchestratorService.cancelProjectWorkflows(
         projectId,
@@ -189,6 +190,16 @@ async function bootstrap(): Promise<void> {
   });
 
   if (orchestrationRuntime) {
+    orchestrationRuntime.eventBridge.onWorkflowUpdated((workflow) => {
+      sendToMainWindow(IPC_CHANNELS.ORCHESTRATION_WORKFLOW_UPDATED, workflow);
+    });
+    orchestrationRuntime.eventBridge.onExecutionEventBatch((batch) => {
+      sendToMainWindow(IPC_CHANNELS.ORCHESTRATION_EXECUTION_EVENT, batch);
+    });
+    orchestrationRuntime.eventBridge.onRecoverySummary((summary) => {
+      sendToMainWindow(IPC_CHANNELS.ORCHESTRATION_RECOVERY_SUMMARY, summary);
+    });
+
     try {
       await orchestrationRuntime.initialize();
     } catch (error) {

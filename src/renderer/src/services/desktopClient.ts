@@ -4,18 +4,27 @@ import type {
   AgentActivityEntry,
   AgentEnvironmentSlot,
   AgentMultiplexerApi,
+  AgentRoleDefinition,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ApproveWorkflowRequest,
+  CancelTaskRequest,
   ChatThread,
   ConversationRecord,
+  CoordinatorAvailability,
+  CoordinatorProviderId,
+  CoordinatorStatusSnapshot,
+  CoordinatorUsageSummary,
   CreateAccountProfileInput,
   CreateEntryRequest,
   CreateEntryResult,
+  CreateManualDraftWorkflowRequest,
   CreateTerminalRequest,
   DeleteEntryRequest,
   DetectedShellOption,
   DiscoveredNativeConversation,
+  GenerateDraftWorkflowRequest,
   GitDiffRequest,
   GitDiffResult,
   GitWorkingTreeStatus,
@@ -23,6 +32,7 @@ import type {
   LaunchProviderTerminalRequest,
   ListDirectoryRequest,
   ListDirectoryResult,
+  OrchestrationExecutionEventBatch,
   ProjectMetadata,
   ProjectRegistryState,
   ProviderId,
@@ -32,14 +42,23 @@ import type {
   RenameEntryRequest,
   RenameEntryResult,
   ResumeConversationRequest,
+  ResumeRevisionTaskRequest,
+  RetryTaskRequest,
+  SetCoordinatorApiKeyRequest,
+  StartupRecoverySummary,
   SubmitChatPromptRequest,
   SubmitChatPromptResult,
+  TaskScopeRequest,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
   TerminalStatusEvent,
   UnsubscribeFn,
   UpdateAccountProfileInput,
+  WorkflowActionReasonRequest,
+  WorkflowRecord,
+  WorkflowRoutingPreview,
+  WorkflowScopeRequest,
   WorkspaceChangedEvent,
   WorkspaceGitStatusResult,
   WriteFileRequest,
@@ -427,6 +446,218 @@ export const desktopClient = {
         throw new Error('Workspace Chat IPC bridge is unavailable.');
       }
       return unwrapResult(await chatBridge.clearThread(projectId));
+    },
+  },
+
+  coordinator: {
+    async getStatus(providerId?: CoordinatorProviderId): Promise<CoordinatorStatusSnapshot> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      return unwrapResult(await coordinatorBridge.getStatus(providerId));
+    },
+
+    async setApiKey(request: SetCoordinatorApiKeyRequest): Promise<CoordinatorStatusSnapshot> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      return unwrapResult(await coordinatorBridge.setApiKey(request));
+    },
+
+    async removeApiKey(providerId?: CoordinatorProviderId): Promise<CoordinatorStatusSnapshot> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      return unwrapResult(await coordinatorBridge.removeApiKey(providerId));
+    },
+
+    async testConnection(providerId?: CoordinatorProviderId): Promise<CoordinatorAvailability> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      return unwrapResult(await coordinatorBridge.testConnection(providerId));
+    },
+
+    async getUsageSummary(providerId?: CoordinatorProviderId): Promise<CoordinatorUsageSummary> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      return unwrapResult(await coordinatorBridge.getUsageSummary(providerId));
+    },
+
+    async resetUsage(): Promise<void> {
+      const coordinatorBridge = getBridge().coordinator;
+      if (!coordinatorBridge) {
+        throw new Error('Coordinator IPC bridge is unavailable.');
+      }
+      unwrapResult(await coordinatorBridge.resetUsage());
+    },
+  },
+
+  orchestration: {
+    async listRoles(): Promise<AgentRoleDefinition[]> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return [];
+      }
+      return unwrapResult(await orchBridge.listRoles());
+    },
+
+    async getRecoverySummary(): Promise<StartupRecoverySummary | null> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return null;
+      }
+      return unwrapResult(await orchBridge.getRecoverySummary());
+    },
+
+    async listWorkflows(projectId: string): Promise<WorkflowRecord[]> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return [];
+      }
+      return unwrapResult(await orchBridge.listWorkflows(projectId));
+    },
+
+    async getWorkflow(request: WorkflowScopeRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.getWorkflow(request));
+    },
+
+    async generateDraft(request: GenerateDraftWorkflowRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.generateDraft(request));
+    },
+
+    async createManualDraft(request: CreateManualDraftWorkflowRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.createManualDraft(request));
+    },
+
+    async previewRouting(request: WorkflowScopeRequest): Promise<WorkflowRoutingPreview> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.previewRouting(request));
+    },
+
+    async approveWorkflow(request: ApproveWorkflowRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.approveWorkflow(request));
+    },
+
+    async discardDraft(request: WorkflowScopeRequest): Promise<void> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      unwrapResult(await orchBridge.discardDraft(request));
+    },
+
+    async approveTask(request: TaskScopeRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.approveTask(request));
+    },
+
+    async startWorkflow(request: WorkflowScopeRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.startWorkflow(request));
+    },
+
+    async pauseWorkflow(request: WorkflowScopeRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.pauseWorkflow(request));
+    },
+
+    async resumeWorkflow(request: WorkflowScopeRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.resumeWorkflow(request));
+    },
+
+    async cancelWorkflow(request: WorkflowActionReasonRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.cancelWorkflow(request));
+    },
+
+    async cancelTask(request: CancelTaskRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.cancelTask(request));
+    },
+
+    async retryTask(request: RetryTaskRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.retryTask(request));
+    },
+
+    async resumeRevisionTask(request: ResumeRevisionTaskRequest): Promise<WorkflowRecord> {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        throw new Error('Orchestration IPC bridge is unavailable.');
+      }
+      return unwrapResult(await orchBridge.resumeRevisionTask(request));
+    },
+
+    onWorkflowUpdated(listener: (workflow: WorkflowRecord) => void): UnsubscribeFn {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return () => {};
+      }
+      return orchBridge.onWorkflowUpdated(listener);
+    },
+
+    onExecutionEvent(listener: (batch: OrchestrationExecutionEventBatch) => void): UnsubscribeFn {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return () => {};
+      }
+      return orchBridge.onExecutionEvent(listener);
+    },
+
+    onRecoverySummary(listener: (summary: StartupRecoverySummary) => void): UnsubscribeFn {
+      const orchBridge = getBridge().orchestration;
+      if (!orchBridge) {
+        return () => {};
+      }
+      return orchBridge.onRecoverySummary(listener);
     },
   },
 };

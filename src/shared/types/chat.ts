@@ -20,6 +20,7 @@ export interface ChatMessage {
   content: string;
   detail?: string | null;
   unauthenticatedProviders?: ProviderId[];
+  workflowId?: string | null;
   createdAt: string;
 }
 

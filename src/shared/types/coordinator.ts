@@ -86,3 +86,14 @@ export interface CoordinatorPreferences {
   maxRetries: number;
   pricingOverrides?: Record<string, CoordinatorModelPricing>;
 }
+
+export interface CoordinatorStatusSnapshot {
+  credential: CoordinatorCredentialStatus;
+  availability: CoordinatorAvailability;
+}
+
+export interface SetCoordinatorApiKeyRequest {
+  providerId?: CoordinatorProviderId;
+  apiKey: string;
+  persistence: 'encrypted_disk' | 'session_memory';
+}

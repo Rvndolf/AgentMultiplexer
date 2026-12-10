@@ -557,6 +557,32 @@ export class WorkflowManager {
     return wf;
   }
 
+  async discardDraftWorkflow(projectId: string, workflowId: string): Promise<void> {
+    await this.withProjectLock(projectId, async () => {
+      const repo = this.getRepository(projectId);
+      const list = await repo.load();
+      const index = list.findIndex((w) => w.id === workflowId);
+      if (index < 0) {
+        throw new Error(`Workflow "${workflowId}" not found for project "${projectId}".`);
+      }
+      const target = list[index]!;
+      if (target.projectId !== projectId) {
+        throw new Error(`Workflow "${workflowId}" does not belong to project "${projectId}".`);
+      }
+      if (target.status !== 'draft' && target.status !== 'awaiting_approval') {
+        throw new Error(`Cannot discard workflow in status "${target.status}".`);
+      }
+      const next = [...list.slice(0, index), ...list.slice(index + 1)];
+      await repo.save(next);
+      this.workflowProjectIndex.delete(workflowId);
+      this.logger.info('Discarded draft workflow', {
+        workflowId,
+        projectId,
+        previousStatus: target.status,
+      });
+    });
+  }
+
   async updateDraftPlan(
     workflowId: string,
     updates: {

@@ -61,7 +61,7 @@ export const IPC_CHANNELS = {
   CHAT_SUBMIT_PROMPT: 'chat:submit-prompt',
   CHAT_CLEAR_THREAD: 'chat:clear-thread',
 
-  // Tasks (Phase 4)
+  // Tasks (Phase 4 legacy stubs — keep untouched)
   TASK_LIST: 'task:list',
   TASK_CREATE: 'task:create',
   TASK_UPDATE: 'task:update',
@@ -71,6 +71,36 @@ export const IPC_CHANNELS = {
   TASK_CANCEL: 'task:cancel',
   TASK_RESUBMIT_RECOVERY: 'task:resubmit-recovery',
   TASK_UPDATED: 'task:updated',
+
+  // Coordinator (Phase 4 Milestone 5.2)
+  COORDINATOR_GET_STATUS: 'coordinator:get-status',
+  COORDINATOR_SET_API_KEY: 'coordinator:set-api-key',
+  COORDINATOR_REMOVE_API_KEY: 'coordinator:remove-api-key',
+  COORDINATOR_TEST_CONNECTION: 'coordinator:test-connection',
+  COORDINATOR_GET_USAGE_SUMMARY: 'coordinator:get-usage-summary',
+  COORDINATOR_RESET_USAGE: 'coordinator:reset-usage',
+
+  // Orchestration (Phase 4 Milestone 5.2)
+  ORCHESTRATION_LIST_ROLES: 'orchestration:list-roles',
+  ORCHESTRATION_GET_RECOVERY_SUMMARY: 'orchestration:get-recovery-summary',
+  ORCHESTRATION_LIST_WORKFLOWS: 'orchestration:list-workflows',
+  ORCHESTRATION_GET_WORKFLOW: 'orchestration:get-workflow',
+  ORCHESTRATION_GENERATE_DRAFT: 'orchestration:generate-draft',
+  ORCHESTRATION_CREATE_MANUAL_DRAFT: 'orchestration:create-manual-draft',
+  ORCHESTRATION_PREVIEW_ROUTING: 'orchestration:preview-routing',
+  ORCHESTRATION_APPROVE_WORKFLOW: 'orchestration:approve-workflow',
+  ORCHESTRATION_DISCARD_DRAFT: 'orchestration:discard-draft',
+  ORCHESTRATION_APPROVE_TASK: 'orchestration:approve-task',
+  ORCHESTRATION_START_WORKFLOW: 'orchestration:start-workflow',
+  ORCHESTRATION_PAUSE_WORKFLOW: 'orchestration:pause-workflow',
+  ORCHESTRATION_RESUME_WORKFLOW: 'orchestration:resume-workflow',
+  ORCHESTRATION_CANCEL_WORKFLOW: 'orchestration:cancel-workflow',
+  ORCHESTRATION_CANCEL_TASK: 'orchestration:cancel-task',
+  ORCHESTRATION_RETRY_TASK: 'orchestration:retry-task',
+  ORCHESTRATION_RESUME_REVISION_TASK: 'orchestration:resume-revision-task',
+  ORCHESTRATION_WORKFLOW_UPDATED: 'orchestration:workflow-updated',
+  ORCHESTRATION_EXECUTION_EVENT: 'orchestration:execution-event',
+  ORCHESTRATION_RECOVERY_SUMMARY: 'orchestration:recovery-summary',
 
   // Projects & Workspace (Phase 3A + Phase 5 worktrees)
   PROJECT_LIST: 'project:list',

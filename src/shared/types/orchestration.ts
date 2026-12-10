@@ -352,3 +352,94 @@ export interface OrchestrationExecutionEventBatch {
   events: NormalizedExecutionEvent[];
   truncatedCount: number;
 }
+
+export interface TaskRoutingPreviewEntry {
+  taskId: string;
+  roleId: string;
+  writeAccessRequired: boolean;
+  routed: boolean;
+  providerId: ProviderId | null;
+  accountId: string | null;
+  reason: string;
+  considered: Array<{
+    providerId: ProviderId;
+    eligible: boolean;
+    score: number;
+    reason: string;
+  }>;
+}
+
+export interface WorkflowRoutingPreview {
+  workflowId: string;
+  projectId: string;
+  generatedAt: string;
+  tasks: TaskRoutingPreviewEntry[];
+}
+
+export interface GenerateDraftWorkflowRequest {
+  projectId: string;
+  objective: string;
+  relevantPaths?: string[];
+  coordinatorProviderId?: CoordinatorProviderId;
+  modelId?: string;
+  executionSettings?: Partial<WorkflowExecutionSettings>;
+  recordInChat?: boolean;
+}
+
+export interface CreateManualDraftWorkflowRequest {
+  projectId: string;
+  title: string;
+  objective: string;
+  summary?: string;
+  tasks: GeneratedPlanTaskInput[];
+  risks?: string[];
+  executionSettings?: Partial<WorkflowExecutionSettings>;
+  recordInChat?: boolean;
+}
+
+export interface ApproveWorkflowRequest {
+  projectId: string;
+  workflowId: string;
+  allowWriteActions?: boolean;
+  approveAllWriteTasks?: boolean;
+  approveWriteTaskIds?: string[];
+  approvedBy?: string;
+}
+
+export interface WorkflowScopeRequest {
+  projectId: string;
+  workflowId: string;
+}
+
+export interface WorkflowActionReasonRequest {
+  projectId: string;
+  workflowId: string;
+  reason?: string;
+}
+
+export interface TaskScopeRequest {
+  projectId: string;
+  workflowId: string;
+  taskId: string;
+}
+
+export interface CancelTaskRequest {
+  projectId: string;
+  workflowId: string;
+  taskId: string;
+  reason?: string;
+}
+
+export interface RetryTaskRequest {
+  projectId: string;
+  workflowId: string;
+  taskId: string;
+  reason?: string;
+}
+
+export interface ResumeRevisionTaskRequest {
+  projectId: string;
+  workflowId: string;
+  taskId: string;
+  revisionFeedback?: string;
+}

@@ -20,7 +20,30 @@ import type {
   DiscoveredNativeConversation,
   ResumeConversationRequest,
 } from './conversation';
+import type {
+  CoordinatorAvailability,
+  CoordinatorProviderId,
+  CoordinatorStatusSnapshot,
+  CoordinatorUsageSummary,
+  SetCoordinatorApiKeyRequest,
+} from './coordinator';
 import type { AgentEnvironmentSlot } from './environment';
+import type {
+  AgentRoleDefinition,
+  ApproveWorkflowRequest,
+  CancelTaskRequest,
+  CreateManualDraftWorkflowRequest,
+  GenerateDraftWorkflowRequest,
+  OrchestrationExecutionEventBatch,
+  ResumeRevisionTaskRequest,
+  RetryTaskRequest,
+  StartupRecoverySummary,
+  TaskScopeRequest,
+  WorkflowActionReasonRequest,
+  WorkflowRecord,
+  WorkflowRoutingPreview,
+  WorkflowScopeRequest,
+} from './orchestration';
 import type {
   AddProjectInput,
   CreateEntryRequest,
@@ -171,6 +194,36 @@ export interface AgentMultiplexerApi {
     cancel(taskId: string): Promise<IpcResult<TaskRecord>>;
     resubmitWithApproval(taskId: string, editedPrompt: string): Promise<IpcResult<TaskRecord>>;
     onUpdated(listener: (task: TaskRecord) => void): UnsubscribeFn;
+  };
+  coordinator?: {
+    getStatus(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorStatusSnapshot>>;
+    setApiKey(request: SetCoordinatorApiKeyRequest): Promise<IpcResult<CoordinatorStatusSnapshot>>;
+    removeApiKey(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorStatusSnapshot>>;
+    testConnection(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorAvailability>>;
+    getUsageSummary(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorUsageSummary>>;
+    resetUsage(): Promise<IpcResult<void>>;
+  };
+  orchestration?: {
+    listRoles(): Promise<IpcResult<AgentRoleDefinition[]>>;
+    getRecoverySummary(): Promise<IpcResult<StartupRecoverySummary | null>>;
+    listWorkflows(projectId: string): Promise<IpcResult<WorkflowRecord[]>>;
+    getWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>>;
+    generateDraft(request: GenerateDraftWorkflowRequest): Promise<IpcResult<WorkflowRecord>>;
+    createManualDraft(request: CreateManualDraftWorkflowRequest): Promise<IpcResult<WorkflowRecord>>;
+    previewRouting(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRoutingPreview>>;
+    approveWorkflow(request: ApproveWorkflowRequest): Promise<IpcResult<WorkflowRecord>>;
+    discardDraft(request: WorkflowScopeRequest): Promise<IpcResult<void>>;
+    approveTask(request: TaskScopeRequest): Promise<IpcResult<WorkflowRecord>>;
+    startWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>>;
+    pauseWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>>;
+    resumeWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>>;
+    cancelWorkflow(request: WorkflowActionReasonRequest): Promise<IpcResult<WorkflowRecord>>;
+    cancelTask(request: CancelTaskRequest): Promise<IpcResult<WorkflowRecord>>;
+    retryTask(request: RetryTaskRequest): Promise<IpcResult<WorkflowRecord>>;
+    resumeRevisionTask(request: ResumeRevisionTaskRequest): Promise<IpcResult<WorkflowRecord>>;
+    onWorkflowUpdated(listener: (workflow: WorkflowRecord) => void): UnsubscribeFn;
+    onExecutionEvent(listener: (batch: OrchestrationExecutionEventBatch) => void): UnsubscribeFn;
+    onRecoverySummary(listener: (summary: StartupRecoverySummary) => void): UnsubscribeFn;
   };
   mcp?: {
     checkStatus(): Promise<IpcResult<McpConnectionStatus>>;
