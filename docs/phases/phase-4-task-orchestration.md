@@ -45,5 +45,23 @@ Deliver **AgentMultiplexer's** collaborative multi-agent orchestration layer whi
   - **Startup recovery diagnostics & reporting**: `RecoveryService.reconcileOnStartup()` populates `StartupRecoverySummary.skippedCorruptFiles` and `warnings` for unreadable project files without leaking secrets or file contents, and marks `resumed: true` only when `resumeRecoveredWorkflow()` returns a `running` workflow.
   - **Evaluation & path containment polish**: `ResultEvaluator` rejects coordinator `approved` verdicts that omit any required `custom` criterion, ensures optional-only `structuredCriteria` never bypass plain-string checks, and resolves deleted/nested nonexistent paths via existing ancestor `fs.realpath()` before checking project-root containment.
 
-## 3. Remaining Scope (Milestone 5)
-- **Milestone 5**: IPC handlers, preload bridge, Orchestration Workspace / Plan Review / Coordinator Settings UI, E2E integration tests, and packaging verification.
+## 3. Milestone 5.1 — Main-Process Bootstrap & Lifecycle Integration (`Implemented — Awaiting Independent Audit`)
+- **Composition Root (`src/main/bootstrap/createOrchestrationRuntime.ts`)**:
+  - Composes all Phase 4 services in deterministic dependency order (`CredentialVaultService`, `CoordinatorUsageService`, `RoleRegistry`, `OrchestrationEventBridge`, `WorkflowManager`, `CoordinatorProviderRegistry` + `AnthropicCoordinator`, `ProjectContextManager`, `CoordinatorAgentService`, `TaskRouter`, `ExecutionManager`, `ResultEvaluator`, `OrchestratorService`, and `RecoveryService`), with optional dependency overrides for testing and idempotent single-flight `initialize()` and `disposeAsync()`.
+- **Startup Sequence & Recovery (`src/main/index.ts`)**:
+  - Runs `orchestrationRuntime.initialize()` before `createMainWindow()` inside an error-isolated `try/catch` so persisted workflows are reconciled cleanly before UI queries without blocking app launch on unexpected errors.
+  - Honors `PreferencesService` `orchestration.autoResumeWorkflows` (default `false`), isolates per-project corruption via `RecoveryService.reconcileOnStartup()`, and never auto-approves write-capable tasks.
+- **Graceful Shutdown (`ShutdownManager` + `OrchestratorService.beginShutdown()`)**:
+  - Integrated into the single authoritative `ShutdownManager` via `disposeOrchestrationAsync` (after `stopWatchers()` and before `disposeTerminalsAsync()`).
+  - `OrchestratorService.beginShutdown()` idempotently stops new scheduling/dispatches, clears timeout timers, and suppresses post-shutdown state mutations so `ExecutionManager.disposeAllAsync()` terminates active headless child processes cleanly while preserving persisted `running` state for `RecoveryService` on next launch. Interactive Developer Terminals (`TerminalManager`) remain completely untouched.
+- **Event Bridge (`src/main/services/orchestration/orchestrationEventBridge.ts`)**:
+  - Connects `WorkflowManager.onWorkflowUpdated`, `ExecutionManager.onEvent`, `OrchestratorService.onWorkflowSettled`, and startup `StartupRecoverySummary` into throttled (`120ms`) workflow snapshots (with immediate flush on status transitions), batched/capped (`80ms`, max 50 events / 16 KB per task) `OrchestrationExecutionEventBatch` delivery, `scrubSensitiveStrings` redaction, and task-scoped `AgentActivityService` updates (`sourceKey: <projectId>::<providerId>::task::<taskId>`) that do not collide with interactive PTY slots.
+- **Manual Workflow Credential Independence (`ResultEvaluator`)**:
+  - `ResultEvaluator` skips coordinator semantic evaluation when `workflow.coordinatorProviderId === null`, allowing manual workflows to run and evaluate deterministically without Anthropic credentials while still enforcing required deterministic and custom criteria.
+- **Known Limitations (Pending Milestones 5.2–5.6)**:
+  - No IPC handlers, preload APIs, or renderer UI are exposed yet (scheduled for Milestones 5.2–5.5).
+  - Legacy Phase 1 `TASK_*` IPC constants remain untouched until Milestone 5.2 adds dedicated `COORDINATOR_*` and `ORCHESTRATION_*` namespaces.
+  - Live Electron `safeStorage` async encryption runtime behavior will be verified in Milestone 5.6 Electron integration tests.
+
+## 4. Remaining Scope (Milestones 5.2–5.6)
+- **Milestones 5.2–5.6**: Typed IPC/preload contracts, Coordinator Settings UI, Chatbox workflow creation & approval UX, live execution monitoring & recovery UI, E2E integration hardening, and packaging verification.

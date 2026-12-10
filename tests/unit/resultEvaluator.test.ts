@@ -670,4 +670,59 @@ describe('ResultEvaluator', () => {
     );
     expect(escapeNonexistent.verdict).toBe('revision_required');
   });
+
+  it('M5.1 Decision B: evaluates manual workflows deterministically without calling coordinator or requiring Anthropic credentials, while still enforcing required criteria', async () => {
+    const dir = await makeTempDir();
+    const coordSpy = {
+      evaluateTaskReport: vi.fn(async () => {
+        throw new Error('Should not be called for manual workflow');
+      }),
+    };
+    const evaluator = new ResultEvaluator({ coordinatorAgentService: coordSpy });
+
+    const manualBaseContext = makeContext(dir, {
+      acceptanceCriteria: ['Implement CSV parser'],
+    });
+    manualBaseContext.workflow.mode = 'manual';
+    manualBaseContext.workflow.coordinatorProviderId = null;
+    manualBaseContext.workflow.coordinatorModelId = null;
+
+    // 1. Manual workflow with satisfied deterministic criteria succeeds without calling coordinator.
+    const passRes = await evaluator.evaluate(manualBaseContext, {
+      status: 'completed',
+      report: makeReport({ summary: 'Implemented CSV parser cleanly.' }),
+    });
+    expect(passRes.verdict).toBe('completed');
+    expect(coordSpy.evaluateTaskReport).not.toHaveBeenCalled();
+
+    // 2. Manual workflow with unmet plain-string test criteria still rejects honestly.
+    const testFailContext = makeContext(dir, {
+      acceptanceCriteria: ['All unit tests pass'],
+    });
+    testFailContext.workflow.mode = 'manual';
+    testFailContext.workflow.coordinatorProviderId = null;
+    const testFailRes = await evaluator.evaluate(testFailContext, {
+      status: 'completed',
+      report: makeReport({ commandsExecuted: ['git status'], testResults: [] }),
+    });
+    expect(testFailRes.verdict).toBe('revision_required');
+    expect(coordSpy.evaluateTaskReport).not.toHaveBeenCalled();
+
+    // 3. Manual workflow with required custom criterion rejects as inconclusive (never silently bypassed).
+    const customContext = makeContext(dir, {
+      acceptanceCriteria: [],
+      structuredCriteria: [
+        { id: 'c-custom', kind: 'custom', description: 'Architecture review approved', required: true },
+      ],
+    });
+    customContext.workflow.mode = 'manual';
+    customContext.workflow.coordinatorProviderId = null;
+    const customRes = await evaluator.evaluate(customContext, {
+      status: 'completed',
+      report: makeReport(),
+    });
+    expect(customRes.verdict).toBe('revision_required');
+    expect(customRes.evaluation?.outcomeClass).toBe('inconclusive');
+    expect(coordSpy.evaluateTaskReport).not.toHaveBeenCalled();
+  });
 });
