@@ -465,4 +465,409 @@ describe('Phase 4 Milestone 5.1 — Main-Process Orchestration Bootstrap & Lifec
 
     await h.runtime.disposeAsync(250);
   });
+
+  it('M5.1-02A: honors custom short disposeAsync(graceMs) on a SIGTERM-ignoring child without being preempted by default gracePeriodMs', async () => {
+    const storageDir = await makeTempDir();
+    const repoA = path.join(storageDir, 'repo-a');
+    await fs.mkdir(repoA, { recursive: true });
+
+    const preferencesService = PreferencesService.createFromDirectory(storageDir);
+    const accountManager = AccountManager.createFromDirectory(storageDir);
+    const fileService = new ProjectFileService();
+    const gitService = new ProjectGitService(fileService);
+    const projectWorkspaceService = ProjectWorkspaceService.createFromDirectory(storageDir, gitService);
+    const projectA = await projectWorkspaceService.add({ rootPath: repoA, name: 'GraceRepo' });
+
+    const caps: ProviderCapabilities = {
+      supportsInteractivePty: true,
+      supportsHeadlessJson: true,
+      supportsAcp: false,
+      supportsAccountProfiles: false,
+      supportsAuthLoginCommand: false,
+      supportsConversationDiscovery: false,
+      supportsNativeResume: true,
+      supportsCrossAccountResume: 'unsupported',
+      supportsMcpConfig: false,
+      supportsModelSelection: false,
+      supportsAvailabilityReporting: true,
+      headlessExecution: { readOnly: true, write: true, accountIsolation: 'cli-default-only' },
+    };
+    const sigtermIgnoringRegistry = {
+      get: (providerId: string) =>
+        providerId === 'codex'
+          ? {
+              id: 'codex',
+              displayName: 'Codex CLI',
+              defaultRoleLabel: 'Researcher',
+              getCapabilities: () => caps,
+              buildHeadlessSpec: () => ({
+                executable: process.execPath,
+                args: [
+                  '-e',
+                  'process.on("SIGTERM", () => {}); process.stdout.write(JSON.stringify({type:"thread.started",thread_id:"t"})+"\\n"); setInterval(() => {}, 1000);',
+                ],
+              }),
+            }
+          : null,
+      list: () => [],
+    } as unknown as ProviderRegistry;
+
+    const runtime = createOrchestrationRuntime({
+      storageDir,
+      preferencesService,
+      accountManager,
+      providerRegistry: sigtermIgnoringRegistry,
+      agentEnvironmentManager: createFakeEnvironmentManager(() => [projectA.id]),
+      projectWorkspaceService,
+      projectFileService: fileService,
+      projectGitService: gitService,
+      gracePeriodMs: 5000,
+    });
+
+    const wf = await runtime.workflowManager.persistDraftWorkflow(
+      buildManualDraftWorkflow({
+        projectId: projectA.id,
+        title: 'Ignore SIGTERM',
+        objective: 'Honor custom graceMs',
+        tasks: [
+          {
+            id: 't1',
+            title: 'Ignore SIGTERM',
+            description: 'Stay alive until SIGKILL',
+            roleId: 'researcher',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: false,
+          },
+        ],
+      }),
+    );
+    await runtime.workflowManager.approveWorkflow(wf.id);
+    await runtime.orchestratorService.startWorkflow(wf.id);
+
+    await vi.waitFor(
+      () => {
+        expect(runtime.executionManager.listActiveRuns()).toHaveLength(1);
+      },
+      { timeout: 5000 },
+    );
+
+    const startMs = Date.now();
+    const disposeResult = await runtime.disposeAsync(120);
+    const elapsedMs = Date.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(2000);
+    expect(disposeResult.persistenceDrained).toBe(true);
+    expect(disposeResult.timedOut).toBe(false);
+    expect(runtime.executionManager.listActiveRuns()).toHaveLength(0);
+    expect(runtime.getState()).toBe('disposed');
+  });
+
+  it('M5.1-02B: drains delayed WorkflowManager persistence writes within budget and reports timeout honestly when deadline expires', async () => {
+    const h1 = await setupTestHarness();
+    let releaseFirstWrite!: () => void;
+    const delayedWrite = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+
+    // Inject a delayed locked write on Project A.
+    const lockPromise = (
+      h1.runtime.workflowManager as unknown as {
+        withProjectLock: <T>(projectId: string, fn: () => Promise<T>) => Promise<T>;
+      }
+    ).withProjectLock(h1.projectA.id, async () => {
+      await delayedWrite;
+    });
+
+    let settledBeforeRelease = false;
+    const disposePromise = h1.runtime
+      .disposeAsync(100, { persistenceDrainMs: 600 })
+      .then((res) => {
+        settledBeforeRelease = true;
+        return res;
+      });
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settledBeforeRelease).toBe(false);
+
+    releaseFirstWrite();
+    const res1 = await disposePromise;
+    await lockPromise;
+    expect(res1).toEqual({
+      persistenceDrained: true,
+      timedOut: false,
+      pendingPersistenceCount: 0,
+    });
+
+    // Now test bounded timeout when a write hangs past persistenceDrainMs.
+    const h2 = await setupTestHarness();
+    let releaseHungWrite!: () => void;
+    const hungWrite = new Promise<void>((resolve) => {
+      releaseHungWrite = resolve;
+    });
+    const hungLock = (
+      h2.runtime.workflowManager as unknown as {
+        withProjectLock: <T>(projectId: string, fn: () => Promise<T>) => Promise<T>;
+      }
+    ).withProjectLock(h2.projectA.id, async () => {
+      await hungWrite;
+    });
+
+    const res2 = await h2.runtime.disposeAsync(50, { persistenceDrainMs: 60 });
+    expect(res2.persistenceDrained).toBe(false);
+    expect(res2.timedOut).toBe(true);
+    expect(res2.pendingPersistenceCount).toBeGreaterThanOrEqual(1);
+
+    releaseHungWrite();
+    await hungLock;
+  });
+
+  it('M5.1-03: retries initialize() after transient role/preference failures, isolates recovery errors, prevents recovery after disposeAsync(), and supports repeated disposal', async () => {
+    const h = await setupTestHarness();
+
+    const loadSpy = vi.spyOn(h.runtime.roleRegistry, 'load');
+    loadSpy.mockRejectedValueOnce(new Error('Transient role load failure'));
+    await expect(h.runtime.initialize()).rejects.toThrow('Transient role load failure');
+    expect(h.runtime.getState()).toBe('idle');
+
+    const prefsSpy = vi.spyOn(h.preferencesService, 'get');
+    prefsSpy.mockRejectedValueOnce(new Error('Transient prefs read failure'));
+    await expect(h.runtime.initialize()).rejects.toThrow('Transient prefs read failure');
+    expect(h.runtime.getState()).toBe('idle');
+
+    // Subsequent initialize() succeeds cleanly.
+    const okInit = await h.runtime.initialize();
+    expect(okInit.recoveryError).toBeNull();
+    expect(h.runtime.getState()).toBe('ready');
+
+    // Unexpected RecoveryService throw is isolated safely.
+    const hErr = await setupTestHarness();
+    vi.spyOn(hErr.runtime.recoveryService, 'reconcileOnStartup').mockRejectedValueOnce(
+      new Error('Unexpected recovery crash with sk-ant-api03-secret123456'),
+    );
+    const isolated = await hErr.runtime.initialize();
+    expect(isolated.recoveryError).toContain('[REDACTED]');
+    expect(isolated.recoveryError).not.toContain('sk-ant-api03-secret123456');
+    expect(hErr.runtime.getState()).toBe('ready');
+    await hErr.runtime.disposeAsync();
+
+    // Disposal racing suspended roleRegistry.load() prevents RecoveryService.reconcileOnStartup() from running.
+    const hRace = await setupTestHarness();
+    let releaseRoleLoad!: () => void;
+    vi.spyOn(hRace.runtime.roleRegistry, 'load').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseRoleLoad = () => resolve([]);
+        }),
+    );
+    const reconcileSpy = vi.spyOn(hRace.runtime.recoveryService, 'reconcileOnStartup');
+    const initRacePromise = hRace.runtime.initialize();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const [disposeA, disposeB] = await Promise.all([
+      hRace.runtime.disposeAsync(),
+      hRace.runtime.disposeAsync(),
+    ]);
+    expect(disposeA).toEqual(disposeB);
+
+    releaseRoleLoad();
+    const raceInitResult = await initRacePromise;
+    expect(reconcileSpy).not.toHaveBeenCalled();
+    expect(raceInitResult.recoveryError).toMatch(/disposing or disposed/i);
+    expect(hRace.runtime.getState()).toBe('disposed');
+  });
+
+  it('M5.1-04: persistDraftWorkflow() enforces draft/approval invariants while accepting valid read-only and approval-gated write drafts', async () => {
+    const h = await setupTestHarness();
+
+    const validReadOnly = buildManualDraftWorkflow({
+      projectId: h.projectA.id,
+      title: 'Valid Read Draft',
+      objective: 'Read only',
+      tasks: [
+        {
+          id: 't1',
+          title: 'Inspect',
+          description: 'Read',
+          roleId: 'researcher',
+          priority: 'medium',
+          dependencies: [],
+          acceptanceCriteria: ['Done'],
+          writeAccessRequired: false,
+        },
+      ],
+    });
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(validReadOnly)).resolves.toMatchObject({
+      id: validReadOnly.id,
+    });
+
+    const validWrite = buildManualDraftWorkflow({
+      projectId: h.projectA.id,
+      title: 'Valid Write Draft',
+      objective: 'Write gated',
+      tasks: [
+        {
+          id: 't1',
+          title: 'Edit',
+          description: 'Write',
+          roleId: 'developer',
+          priority: 'medium',
+          dependencies: [],
+          acceptanceCriteria: ['Done'],
+          writeAccessRequired: true,
+        },
+      ],
+    });
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(validWrite)).resolves.toMatchObject({
+      id: validWrite.id,
+    });
+
+    const makeInvalidBase = () =>
+      buildManualDraftWorkflow({
+        projectId: h.projectA.id,
+        title: 'Invalid Draft',
+        objective: 'Should reject',
+        tasks: [
+          {
+            id: 't1',
+            title: 'Write',
+            description: 'Write',
+            roleId: 'developer',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: true,
+          },
+        ],
+      });
+
+    // Rejects non-pending task
+    const nonPending = makeInvalidBase();
+    nonPending.tasks[0]!.status = 'running';
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(nonPending)).rejects.toThrow(
+      /must be in "pending" status/i,
+    );
+
+    // Rejects pre-approved draft
+    const preApproved = makeInvalidBase();
+    preApproved.approvedAt = new Date().toISOString();
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(preApproved)).rejects.toThrow(
+      /approvedAt/i,
+    );
+
+    // Rejects allowWriteActions: true on unapproved draft
+    const writeEnabled = makeInvalidBase();
+    writeEnabled.executionSettings.allowWriteActions = true;
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(writeEnabled)).rejects.toThrow(
+      /allowWriteActions/i,
+    );
+
+    // Rejects write task with requiresApproval: false
+    const bypassApproval = makeInvalidBase();
+    bypassApproval.tasks[0]!.requiresApproval = false;
+    await expect(h.runtime.workflowManager.persistDraftWorkflow(bypassApproval)).rejects.toThrow(
+      /requiresApproval: true/i,
+    );
+
+    await h.runtime.disposeAsync();
+  });
+
+  it('M5.1-06: cancelProjectWorkflows cancels draft/awaiting/paused/running workflows, preserves terminal & other projects, races start/resume safely, and throws on failure', async () => {
+    const h = await setupTestHarness();
+
+    const makeSingleTaskDraft = (projectId: string, title: string) =>
+      buildManualDraftWorkflow({
+        projectId,
+        title,
+        objective: title,
+        tasks: [
+          {
+            id: 't1',
+            title: 'Task 1',
+            description: 'Work',
+            roleId: 'researcher',
+            priority: 'medium',
+            dependencies: [],
+            acceptanceCriteria: ['Done'],
+            writeAccessRequired: false,
+          },
+        ],
+      });
+
+    const wfDraft = await h.runtime.workflowManager.persistDraftWorkflow({
+      ...makeSingleTaskDraft(h.projectA.id, 'Draft'),
+      status: 'draft',
+    });
+    const wfAwaiting = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Awaiting'),
+    );
+    const wfPaused = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Paused'),
+    );
+    await h.runtime.workflowManager.approveWorkflow(wfPaused.id);
+    await h.runtime.workflowManager.transitionWorkflowStatus(wfPaused.id, 'running', 'Start');
+    await h.runtime.workflowManager.transitionWorkflowStatus(wfPaused.id, 'paused', 'Pause');
+
+    const wfCompleted = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectA.id, 'Completed'),
+    );
+    await h.runtime.workflowManager.approveWorkflow(wfCompleted.id);
+    await h.runtime.workflowManager.transitionWorkflowStatus(wfCompleted.id, 'running', 'Start');
+    await h.runtime.workflowManager.transitionTaskStatus(wfCompleted.id, 't1', 'ready');
+    await h.runtime.workflowManager.transitionTaskStatus(wfCompleted.id, 't1', 'assigned');
+    await h.runtime.workflowManager.transitionTaskStatus(wfCompleted.id, 't1', 'running');
+    await h.runtime.workflowManager.transitionTaskStatus(wfCompleted.id, 't1', 'evaluating');
+    await h.runtime.workflowManager.transitionTaskStatus(wfCompleted.id, 't1', 'completed');
+    await h.runtime.workflowManager.settleWorkflow(wfCompleted.id, 'completed', (w) => ({
+      workflowId: w.id,
+      outcome: 'completed',
+      summary: 'Done',
+      completedTaskIds: ['t1'],
+      failedTaskIds: [],
+      blockedTaskIds: [],
+      providersUsed: ['codex'],
+      filesModified: [],
+      remainingIssues: [],
+      generatedAt: new Date().toISOString(),
+    }));
+
+    const wfOther = await h.runtime.workflowManager.persistDraftWorkflow(
+      makeSingleTaskDraft(h.projectB.id, 'Other Project'),
+    );
+
+    // Race cancelProjectWorkflows against startWorkflow and resumeWorkflow.
+    const startRace = h.runtime.orchestratorService.startWorkflow(wfAwaiting.id).catch(() => null);
+    const resumeRace = h.runtime.orchestratorService.resumeWorkflow(wfPaused.id).catch(() => null);
+    const cancelled = await h.runtime.orchestratorService.cancelProjectWorkflows(
+      h.projectA.id,
+      'Project removed',
+    );
+    await Promise.all([startRace, resumeRace]);
+
+    const cancelledIds = cancelled.map((w) => w.id).sort();
+    expect(cancelledIds).toEqual([wfDraft.id, wfAwaiting.id, wfPaused.id].sort());
+    for (const id of [wfDraft.id, wfAwaiting.id, wfPaused.id]) {
+      expect((await h.runtime.workflowManager.getOrThrow(id)).status).toBe('cancelled');
+    }
+    expect((await h.runtime.workflowManager.getOrThrow(wfCompleted.id)).status).toBe('completed');
+    expect((await h.runtime.workflowManager.getOrThrow(wfOther.id)).status).toBe(
+      'awaiting_approval',
+    );
+
+    // Repeated cancellation is safe and idempotent.
+    await expect(
+      h.runtime.orchestratorService.cancelProjectWorkflows(h.projectA.id, 'Repeat'),
+    ).resolves.toEqual([]);
+
+    // Failure during cancellation throws so PROJECT_REMOVE aborts before deleting project.
+    vi.spyOn(h.runtime.workflowManager, 'listByProject').mockRejectedValueOnce(
+      new Error('Corrupt project file'),
+    );
+    await expect(
+      h.runtime.orchestratorService.cancelProjectWorkflows(h.projectA.id, 'Fail'),
+    ).rejects.toThrow('Corrupt project file');
+
+    await h.runtime.disposeAsync(250);
+  });
 });

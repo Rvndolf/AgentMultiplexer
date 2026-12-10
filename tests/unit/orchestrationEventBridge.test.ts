@@ -296,10 +296,228 @@ describe('OrchestrationEventBridge', () => {
     const entries = activityService.list(wf.projectId);
     expect(entries).toHaveLength(2);
     const ptyEntry = entries.find((e) => e.id === `${wf.projectId}::codex`);
-    const taskEntry = entries.find((e) => e.id === `${wf.projectId}::codex::task::t1`);
+    const taskEntry = entries.find((e) => e.id === `${wf.projectId}::codex::${wf.id}::t1`);
     expect(ptyEntry?.terminalId).toBe('pty-term-1');
     expect(ptyEntry?.status).toBe('waiting');
     expect(taskEntry?.status).toBe('working');
+  });
+
+  it('M5.1-01: isolates concurrent workflow activity with identical task/provider IDs and cleans up on completion, failure, cancellation, settlement, and disposal', () => {
+    const activityService = new AgentActivityService(undefined, 0);
+    const bridge = new OrchestrationEventBridge({
+      agentActivityService: activityService,
+      workflowThrottleMs: 0,
+      executionBatchMs: 0,
+    });
+    bridges.push(bridge);
+
+    const projectId = crypto.randomUUID();
+    const wfA = makeWorkflow({ projectId });
+    const wfB = makeWorkflow({ projectId });
+
+    // Interactive PTY slot must stay intact throughout.
+    activityService.syncFromEnvironmentSlot({
+      id: `${projectId}::codex`,
+      projectId,
+      providerId: 'codex',
+      displayName: 'Codex CLI',
+      defaultRoleLabel: 'Researcher',
+      workingDirectory: '/tmp/repo',
+      terminalId: 'pty-keep',
+      version: '0.1.0',
+      executablePath: 'codex',
+      installState: 'installed',
+      authState: 'authenticated',
+      authMethod: 'chatgpt',
+      authCheckedAt: new Date().toISOString(),
+      terminalState: 'cli_running',
+      modelVerificationState: 'unverified',
+      executionState: 'idle',
+      detail: 'Interactive PTY ready',
+      diagnosticWarning: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    bridge.handleWorkflowUpdated(wfA);
+    bridge.handleWorkflowUpdated(wfB);
+    const ts = new Date().toISOString();
+
+    bridge.handleExecutionEvent({
+      type: 'session_started',
+      runId: 'run-a',
+      workflowId: wfA.id,
+      taskId: 't1',
+      providerId: 'codex',
+      nativeSessionId: null,
+      timestamp: ts,
+    });
+    bridge.handleExecutionEvent({
+      type: 'session_started',
+      runId: 'run-b',
+      workflowId: wfB.id,
+      taskId: 't1',
+      providerId: 'codex',
+      nativeSessionId: null,
+      timestamp: ts,
+    });
+
+    const both = activityService.list(projectId);
+    expect(both).toHaveLength(3);
+    expect(both.some((e) => e.id === `${projectId}::codex::${wfA.id}::t1`)).toBe(true);
+    expect(both.some((e) => e.id === `${projectId}::codex::${wfB.id}::t1`)).toBe(true);
+
+    // Settling wfA removes only wfA's task activity, leaving wfB and interactive PTY intact.
+    bridge.handleWorkflowSettled({
+      ...wfA,
+      status: 'completed',
+      tasks: [{ ...wfA.tasks[0]!, status: 'completed' }],
+    });
+    expect(activityService.list(projectId).map((e) => e.id).sort()).toEqual([
+      `${projectId}::codex`,
+      `${projectId}::codex::${wfB.id}::t1`,
+    ].sort());
+
+    // Post-settlement events for wfA do not recreate stale activity entries.
+    bridge.handleExecutionEvent({
+      type: 'tool_activity',
+      runId: 'run-a',
+      workflowId: wfA.id,
+      taskId: 't1',
+      providerId: 'codex',
+      phase: 'start',
+      toolName: 'read',
+      summary: 'Late event',
+      timestamp: ts,
+    });
+    expect(activityService.list(projectId).some((e) => e.id.includes(wfA.id))).toBe(false);
+
+    // Failure/cancellation completed events remove the task entry.
+    bridge.handleExecutionEvent({
+      type: 'completed',
+      runId: 'run-b',
+      workflowId: wfB.id,
+      taskId: 't1',
+      providerId: 'codex',
+      status: 'failed',
+      exitCode: 1,
+      signal: null,
+      summary: 'Failed',
+      error: 'boom',
+      durationMs: 10,
+      timestamp: ts,
+    });
+    expect(activityService.list(projectId).map((e) => e.id)).toEqual([`${projectId}::codex`]);
+
+    // Dispose removes all remaining bridge-owned task entries while leaving interactive PTY intact.
+    const wfC = makeWorkflow({ projectId });
+    bridge.handleWorkflowUpdated(wfC);
+    bridge.handleExecutionEvent({
+      type: 'session_started',
+      runId: 'run-c',
+      workflowId: wfC.id,
+      taskId: 't1',
+      providerId: 'codex',
+      nativeSessionId: null,
+      timestamp: ts,
+    });
+    expect(activityService.list(projectId)).toHaveLength(2);
+
+    bridge.dispose();
+    bridge.dispose(); // idempotent
+    expect(activityService.list(projectId).map((e) => e.id)).toEqual([`${projectId}::codex`]);
+
+    // Post-disposal events do not recreate entries.
+    bridge.handleExecutionEvent({
+      type: 'session_started',
+      runId: 'run-c2',
+      workflowId: wfC.id,
+      taskId: 't1',
+      providerId: 'codex',
+      nativeSessionId: null,
+      timestamp: ts,
+    });
+    expect(activityService.list(projectId).map((e) => e.id)).toEqual([`${projectId}::codex`]);
+  });
+
+  it('M5.1-05: deep-scrubs secrets in reportHistory, evaluationHistory, criteriaResults, missingEvidence, commandsExecuted, and risks without mutating source WorkflowRecord', () => {
+    const bridge = new OrchestrationEventBridge({ workflowThrottleMs: 0 });
+    bridges.push(bridge);
+
+    const emitted: WorkflowRecord[] = [];
+    bridge.onWorkflowUpdated((wf) => emitted.push(wf));
+
+    const ts = new Date().toISOString();
+    const secretA = 'sk-ant-api03-historysecret123456';
+    const secretB = 'sk-proj-evalhistorysecret123456';
+    const secretC = 'Bearer criteria-bearer-secret-999999';
+    const secretD = 'ghp_missingevidencegithubsecret123456';
+    const secretE = 'OPENAI_API_KEY=sk-proj-cmdsecret1234567890';
+    const secretF = 'AIzaSyRiskLeakSecret1234567890abcdef';
+
+    const source = makeWorkflow({
+      risks: [`Risk exposes ${secretF}`],
+      tasks: [
+        {
+          ...makeWorkflow().tasks[0]!,
+          reportHistory: [
+            {
+              taskId: 't1',
+              providerId: 'codex',
+              summary: `Report history ${secretA}`,
+              filesModified: [],
+              commandsExecuted: [`curl -H "${secretE}"`],
+              testResults: [],
+              unresolvedIssues: [],
+              completionStatus: 'reported_complete',
+              exitCode: 0,
+              durationMs: 10,
+              evidence: ['legit-evidence'],
+              rawOutputExcerpt: '',
+              createdAt: ts,
+            },
+          ],
+          evaluationHistory: [
+            {
+              taskId: 't1',
+              verdict: 'revision_required',
+              summary: `Eval history ${secretB}`,
+              criteriaResults: [
+                { criterion: 'Check', met: false, evidence: `Failed with ${secretC}` },
+              ],
+              missingEvidence: [`Missing ${secretD}`],
+              revisionFeedback: null,
+              evaluatedBy: 'deterministic',
+              evaluatedAt: ts,
+            },
+          ],
+          evaluation: {
+            taskId: 't1',
+            verdict: 'revision_required',
+            summary: 'Check failed',
+            criteriaResults: [
+              { criterion: 'Check', met: false, evidence: `Evidence ${secretC}` },
+            ],
+            missingEvidence: [`Missing ${secretD}`],
+            revisionFeedback: null,
+            evaluatedBy: 'deterministic',
+            evaluatedAt: ts,
+          },
+        },
+      ],
+    });
+
+    bridge.handleWorkflowUpdated(source);
+    expect(emitted).toHaveLength(1);
+    const outJson = JSON.stringify(emitted[0]!);
+    for (const secret of [secretA, secretB, secretC, secretD, 'sk-proj-cmdsecret1234567890', secretF]) {
+      expect(outJson).not.toContain(secret);
+    }
+    expect(outJson).toContain('legit-evidence');
+
+    // Original source WorkflowRecord must remain unmutated.
+    expect(source.risks[0]).toContain(secretF);
+    expect(source.tasks[0]!.reportHistory![0]!.summary).toContain(secretA);
+    expect(source.tasks[0]!.evaluationHistory![0]!.summary).toContain(secretB);
   });
 
   it('scrubs recovery summaries and disposes idempotently without leaking timers or emissions', () => {
