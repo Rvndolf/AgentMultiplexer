@@ -2,6 +2,7 @@ import { AppLogger } from '../logging/logger';
 
 export interface ShutdownManagerDependencies {
   stopWatchers: () => void | Promise<void>;
+  disposeOrchestrationAsync?: () => Promise<void>;
   disposeTerminalsAsync: () => Promise<void>;
   extraCleanup?: () => void | Promise<void>;
   exitApp: (exitCode: number) => void;
@@ -40,6 +41,16 @@ export class ShutdownManager {
         this.logger.warn('Watcher cleanup reported an error during shutdown', {
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+
+      if (this.deps.disposeOrchestrationAsync) {
+        try {
+          await this.deps.disposeOrchestrationAsync();
+        } catch (error) {
+          this.logger.warn('Orchestration disposal reported an error during shutdown', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
 
       try {

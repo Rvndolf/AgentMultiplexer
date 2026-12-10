@@ -32,6 +32,16 @@ const DEFAULT_PLANNING_ROLES = [
   { id: 'debugger', name: 'Debugger', description: 'Diagnose and fix failures', readOnly: false },
 ];
 
+function pickWorkflowExecutionDefaults(
+  orchestration?: Partial<WorkflowExecutionSettings> & { autoResumeWorkflows?: boolean },
+): Partial<WorkflowExecutionSettings> {
+  if (!orchestration) {
+    return {};
+  }
+  const { autoResumeWorkflows: _ignored, ...workflowSettings } = orchestration;
+  return workflowSettings;
+}
+
 export interface CoordinatorAgentDependencies {
   coordinatorRegistry: CoordinatorProviderRegistry;
   projectWorkspaceService: ProjectWorkspaceService;
@@ -125,7 +135,7 @@ export class CoordinatorAgentService {
       coordinatorProviderId: provider.id,
       coordinatorModelId: result.usage.modelId,
       executionSettings: {
-        ...(prefs.orchestration ?? {}),
+        ...pickWorkflowExecutionDefaults(prefs.orchestration),
         ...(params.executionSettings ?? {}),
       },
     });
@@ -160,7 +170,7 @@ export class CoordinatorAgentService {
       tasks: params.tasks,
       risks: params.risks,
       executionSettings: {
-        ...(prefs.orchestration ?? {}),
+        ...pickWorkflowExecutionDefaults(prefs.orchestration),
         ...(params.executionSettings ?? {}),
       },
     });

@@ -159,6 +159,7 @@ export class OrchestratorService {
   private readonly cancellingWorkflows = new Set<string>();
   private readonly inFlightStarts = new Map<string, Promise<WorkflowRecord>>();
   private readonly inFlightResumes = new Map<string, Promise<WorkflowRecord>>();
+  private shuttingDown = false;
 
   private dispatcher: TaskDispatcher | null;
   private evaluator: TaskOutcomeEvaluator | null;
@@ -166,6 +167,30 @@ export class OrchestratorService {
   constructor(private readonly deps: OrchestratorServiceDependencies) {
     this.dispatcher = deps.dispatcher ?? null;
     this.evaluator = deps.evaluator ?? null;
+  }
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  /**
+   * Idempotently begins graceful application shutdown: stops new scheduling/dispatch,
+   * clears timers/wakeups, and aborts active task controllers while preserving
+   * persisted running state for startup RecoveryService reconciliation.
+   */
+  beginShutdown(): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    this.shuttingDown = true;
+    for (const timer of this.taskTimeouts.values()) {
+      clearTimeout(timer);
+    }
+    this.taskTimeouts.clear();
+    this.pendingProjectWakeups.clear();
+    for (const controller of this.taskControllers.values()) {
+      controller.abort('Application shutting down');
+    }
   }
 
   setDispatcher(dispatcher: TaskDispatcher): void {
@@ -189,6 +214,9 @@ export class OrchestratorService {
    * 'running' state after application restart.
    */
   async resumeRecoveredWorkflow(workflowId: string): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     if (!this.dispatcher) {
       throw new Error('Cannot resume recovered workflow without a registered TaskDispatcher.');
     }
@@ -228,6 +256,9 @@ export class OrchestratorService {
   }
 
   async startWorkflow(workflowId: string): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     if (!this.dispatcher) {
       throw new Error('Cannot start workflow without a registered TaskDispatcher.');
     }
@@ -268,6 +299,9 @@ export class OrchestratorService {
   }
 
   async approveAndContinueTask(workflowId: string, taskId: string): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     const updated = await this.deps.workflowManager.approveTask(workflowId, taskId);
     if (updated.status === 'running') {
       await this.scheduleWorkflow(workflowId);
@@ -285,6 +319,9 @@ export class OrchestratorService {
   }
 
   async resumeWorkflow(workflowId: string): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     if (!this.dispatcher) {
       throw new Error('Cannot resume workflow without a registered TaskDispatcher.');
     }
@@ -386,7 +423,49 @@ export class OrchestratorService {
     return this.deps.workflowManager.getOrThrow(workflowId);
   }
 
+  async cancelProjectWorkflows(
+    projectId: string,
+    reason = 'Project workflows cancelled.',
+  ): Promise<WorkflowRecord[]> {
+    const targetIds = new Set<string>();
+    for (const [workflowId, activeProjectId] of this.activeWorkflowProjects.entries()) {
+      if (activeProjectId === projectId) {
+        targetIds.add(workflowId);
+      }
+    }
+    try {
+      const persisted = await this.deps.workflowManager.listByProject(projectId);
+      for (const wf of persisted) {
+        if (wf.status === 'running' || wf.status === 'paused' || wf.status === 'awaiting_approval') {
+          targetIds.add(wf.id);
+        }
+      }
+    } catch (error) {
+      this.logger.warn('Unable to list persisted project workflows during project cancellation', {
+        projectId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    const cancelled: WorkflowRecord[] = [];
+    for (const workflowId of targetIds) {
+      try {
+        cancelled.push(await this.cancelWorkflow(workflowId, reason));
+      } catch (error) {
+        this.logger.warn('Failed to cancel project workflow', {
+          projectId,
+          workflowId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return cancelled;
+  }
+
   async retryTask(workflowId: string, taskId: string, reason: string): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     if (this.cancellingWorkflows.has(workflowId)) {
       throw new Error(`Cannot retry task "${taskId}" while workflow "${workflowId}" is cancelling.`);
     }
@@ -415,6 +494,9 @@ export class OrchestratorService {
     taskId: string,
     revisionFeedback?: string,
   ): Promise<WorkflowRecord> {
+    if (this.shuttingDown) {
+      throw new Error('Orchestrator is shutting down.');
+    }
     if (this.cancellingWorkflows.has(workflowId)) {
       throw new Error(
         `Cannot resume revision for task "${taskId}" while workflow "${workflowId}" is cancelling.`,
@@ -556,6 +638,9 @@ export class OrchestratorService {
   }
 
   async scheduleWorkflow(workflowId: string): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
     const state = this.schedulingState.get(workflowId);
     if (state?.running) {
       state.rerun = true;
@@ -567,9 +652,12 @@ export class OrchestratorService {
 
     try {
       do {
+        if (this.shuttingDown) {
+          break;
+        }
         entry.rerun = false;
         await this.runSchedulingTick(workflowId);
-      } while (entry.rerun);
+      } while (entry.rerun && !this.shuttingDown);
     } finally {
       this.schedulingState.delete(workflowId);
     }
@@ -602,8 +690,11 @@ export class OrchestratorService {
   }
 
   private async runSchedulingTick(workflowId: string): Promise<void> {
+    if (this.shuttingDown) {
+      return;
+    }
     let wf = await this.deps.workflowManager.getOrThrow(workflowId);
-    if (wf.status !== 'running' || this.cancellingWorkflows.has(workflowId)) {
+    if (wf.status !== 'running' || this.cancellingWorkflows.has(workflowId) || this.shuttingDown) {
       return;
     }
 
@@ -806,6 +897,13 @@ export class OrchestratorService {
             continue;
           }
 
+          if (this.shuttingDown || this.cancellingWorkflows.has(workflowId)) {
+            releasedProjectWriteLock =
+              this.releaseTaskReservations(key, tickProjectId, null) || releasedProjectWriteLock;
+            activeForWorkflow -= 1;
+            break;
+          }
+
           assignedProvider = decision.providerId;
           const effectiveAccountId = postEnvTask.assignedAccountId ?? decision.accountId;
           this.incrementProviderCount(assignedProvider);
@@ -822,7 +920,7 @@ export class OrchestratorService {
             reason: `Dispatched to ${assignedProvider}.`,
           });
 
-          if (this.cancellingWorkflows.has(workflowId)) {
+          if (this.cancellingWorkflows.has(workflowId) || this.shuttingDown) {
             releasedProjectWriteLock =
               this.releaseTaskReservations(key, tickProjectId, assignedProvider) ||
               releasedProjectWriteLock;
@@ -1043,8 +1141,8 @@ export class OrchestratorService {
     this.taskTimeouts.set(taskKey, timeoutTimer);
 
     try {
-      if (this.cancellingWorkflows.has(workflow.id)) {
-        controller.abort('Workflow cancellation in progress.');
+      if (this.cancellingWorkflows.has(workflow.id) || this.shuttingDown) {
+        controller.abort(this.shuttingDown ? 'Application shutting down' : 'Workflow cancellation in progress.');
         return;
       }
 
@@ -1053,6 +1151,10 @@ export class OrchestratorService {
 
       clearTimeout(timeoutTimer);
       this.taskTimeouts.delete(taskKey);
+
+      if (this.shuttingDown) {
+        return;
+      }
 
       const latestBeforeEval = await this.deps.workflowManager.getOrThrow(workflow.id);
       const currentTask = latestBeforeEval.tasks.find((t) => t.id === task.id);
@@ -1106,6 +1208,10 @@ export class OrchestratorService {
 
       if (this.evaluator) {
         finalVerdict = await this.evaluator.evaluate(context, outcome);
+      }
+
+      if (this.shuttingDown) {
+        return;
       }
 
       const latestAfterEval = await this.deps.workflowManager.getOrThrow(workflow.id);
@@ -1221,6 +1327,10 @@ export class OrchestratorService {
       clearTimeout(timeoutTimer);
       this.taskTimeouts.delete(taskKey);
 
+      if (this.shuttingDown) {
+        return;
+      }
+
       const latest = await this.deps.workflowManager.getOrThrow(workflow.id);
       const currentTask = latest.tasks.find((t) => t.id === task.id);
       if (
@@ -1272,10 +1382,12 @@ export class OrchestratorService {
         providerId,
       );
 
-      await this.scheduleWorkflow(workflow.id);
+      if (!this.shuttingDown) {
+        await this.scheduleWorkflow(workflow.id);
 
-      if (releasedProjectWriteLock) {
-        this.scheduleSiblingProjectWakeup(workflow.projectId, workflow.id);
+        if (releasedProjectWriteLock) {
+          this.scheduleSiblingProjectWakeup(workflow.projectId, workflow.id);
+        }
       }
     }
   }

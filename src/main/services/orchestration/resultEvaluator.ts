@@ -202,8 +202,10 @@ export class ResultEvaluator implements TaskOutcomeEvaluator {
       }
     }
 
+    const workflowHasCoordinator = context.workflow.coordinatorProviderId !== null;
     const willUseCoordinator =
       this.useCoordinator &&
+      workflowHasCoordinator &&
       Boolean(this.deps.coordinatorAgentService) &&
       missingEvidence.length === 0 &&
       (semanticCustomCriteria.length > 0 ||

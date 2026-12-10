@@ -368,6 +368,53 @@ export class WorkflowManager {
     });
   }
 
+  /**
+   * Atomically validates and persists a pre-built draft workflow record (e.g. from
+   * CoordinatorAgentService.generateDraftWorkflowPlan) without duplicating workflow IDs.
+   */
+  async persistDraftWorkflow(draftRecord: WorkflowRecord): Promise<WorkflowRecord> {
+    const validated = workflowRecordSchema.parse(draftRecord);
+    if (validated.status !== 'draft' && validated.status !== 'awaiting_approval') {
+      throw new Error(
+        `Cannot persist workflow "${validated.id}" as draft from status "${validated.status}".`,
+      );
+    }
+    for (const task of validated.tasks) {
+      if (task.workflowId !== validated.id || task.projectId !== validated.projectId) {
+        throw new Error(
+          `Task "${task.id}" workflowId/projectId mismatch in draft "${validated.id}".`,
+        );
+      }
+    }
+    const dag = validateTaskDependencyGraph(validated.tasks);
+    if (!dag.valid) {
+      throw new Error(`Invalid workflow plan: ${dag.errors.join('; ')}`);
+    }
+    this.assertValidRoles(validated.tasks);
+
+    if (this.workflowProjectIndex.has(validated.id)) {
+      throw new Error(`Duplicate workflow ID "${validated.id}".`);
+    }
+
+    return this.withProjectLock(validated.projectId, async () => {
+      const repo = this.getRepository(validated.projectId);
+      const current = await repo.load();
+      if (current.some((w) => w.id === validated.id)) {
+        throw new Error(`Duplicate workflow ID "${validated.id}".`);
+      }
+      await repo.save([...current, validated]);
+      this.workflowProjectIndex.set(validated.id, validated.projectId);
+      const cloned = this.cloneWorkflow(validated);
+      this.deps.onWorkflowUpdated?.(cloned);
+      this.logger.info('Persisted draft workflow', {
+        workflowId: validated.id,
+        projectId: validated.projectId,
+        taskCount: validated.tasks.length,
+      });
+      return cloned;
+    });
+  }
+
   async listByProject(projectId: string): Promise<WorkflowRecord[]> {
     return this.withProjectLock(projectId, async () => {
       const list = await this.getRepository(projectId).load();

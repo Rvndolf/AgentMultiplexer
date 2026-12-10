@@ -155,8 +155,9 @@ export class AgentActivityService {
     status: AgentActivityState;
     detail?: string | null;
     terminalId?: string | null;
+    sourceKey?: string;
   }): AgentActivityEntry {
-    const key = this.entryKey(params.projectId, params.providerId);
+    const key = params.sourceKey ?? this.entryKey(params.projectId, params.providerId);
     const existing = this.entries.get(key);
     const entry: AgentActivityEntry = {
       id: key,
@@ -200,6 +201,12 @@ export class AgentActivityService {
       }
     }
     if (changed) {
+      this.scheduleBroadcast();
+    }
+  }
+
+  removeActivity(sourceKey: string): void {
+    if (this.entries.delete(sourceKey)) {
       this.scheduleBroadcast();
     }
   }

@@ -50,6 +50,7 @@ export const orchestrationPreferencesSchema = z
     defaultTimeoutMs: z.number().int().min(10000).max(1800000),
     requireApprovalBeforeRun: z.boolean(),
     allowOpenCodeAutoApprove: z.boolean(),
+    autoResumeWorkflows: z.boolean().optional(),
   })
   .strict();
 
@@ -112,6 +113,7 @@ export function createDefaultPreferences(): AppPreferences {
       defaultTimeoutMs: 300000,
       requireApprovalBeforeRun: true,
       allowOpenCodeAutoApprove: false,
+      autoResumeWorkflows: false,
     },
     updatedAt: new Date().toISOString(),
   };
@@ -172,6 +174,7 @@ export class PreferencesService {
         defaultTimeoutMs: 300000,
         requireApprovalBeforeRun: true,
         allowOpenCodeAutoApprove: false,
+        autoResumeWorkflows: false,
         ...current.orchestration,
         ...patch.orchestration,
       },

@@ -1,5 +1,6 @@
 import type { ProviderId } from './agent';
 import type { CoordinatorProviderId } from './coordinator';
+import type { NormalizedExecutionEvent } from './execution';
 import type { TaskExecutionLogEntry } from './task';
 
 export type WorkflowStatus =
@@ -341,4 +342,13 @@ export interface OrchestrationPreferences {
   defaultTimeoutMs: number;
   requireApprovalBeforeRun: boolean;
   allowOpenCodeAutoApprove: boolean;
+  autoResumeWorkflows?: boolean;
+}
+
+export interface OrchestrationExecutionEventBatch {
+  projectId: string | null;
+  workflowId: string;
+  taskId: string;
+  events: NormalizedExecutionEvent[];
+  truncatedCount: number;
 }
