@@ -1,11 +1,11 @@
 import { useEffect, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { ChevronDown, GripHorizontal } from 'lucide-react';
 import { NAV_SECTIONS } from '@shared/constants/ipc';
-import { PhasePlaceholder } from './components/PhasePlaceholder';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { AgentsWorkspaceView } from './features/agents/AgentsWorkspaceView';
 import { OverviewView } from './features/dashboard/OverviewView';
+import { WorkflowsView } from './features/orchestration/WorkflowsView';
 import { ProjectsManagerView } from './features/projects/ProjectsManagerView';
 import { SettingsView } from './features/settings/SettingsView';
 import { TerminalWorkspace } from './features/terminals/TerminalWorkspace';
@@ -14,6 +14,8 @@ import { useActivityStore } from './stores/useActivityStore';
 import { useAgentStore } from './stores/useAgentStore';
 import { useAppStore } from './stores/useAppStore';
 import { useChatStore } from './stores/useChatStore';
+import { useCoordinatorStore } from './stores/useCoordinatorStore';
+import { useOrchestrationStore } from './stores/useOrchestrationStore';
 import { useProjectStore } from './stores/useProjectStore';
 import { useTerminalStore } from './stores/useTerminalStore';
 
@@ -67,29 +69,36 @@ export function App() {
 
   const { initActivityBridge, ensureProjectEnvironments } = useActivityStore();
   const { loadThread } = useChatStore();
+  const { loadStatus: loadCoordinatorStatus } = useCoordinatorStore();
+  const { initOrchestrationBridge, loadProjectWorkflows } = useOrchestrationStore();
 
   useEffect(() => {
     void initialize();
     const unsubTerminals = initEventBridge();
     const unsubWorkspace = initWorkspaceBridge();
     const unsubActivity = initActivityBridge();
+    const unsubOrchestration = initOrchestrationBridge();
     void loadSessions();
     void loadProjects();
     void initializeAgentWorkspace();
+    void loadCoordinatorStatus();
 
     return () => {
       unsubTerminals();
       unsubWorkspace();
       unsubActivity();
+      unsubOrchestration();
     };
   }, [
     initialize,
     initEventBridge,
     initWorkspaceBridge,
     initActivityBridge,
+    initOrchestrationBridge,
     loadSessions,
     loadProjects,
     initializeAgentWorkspace,
+    loadCoordinatorStatus,
   ]);
 
   useEffect(() => {
@@ -117,7 +126,8 @@ export function App() {
     }
     void ensureProjectEnvironments(activeProject.id).then(() => loadSessions());
     void loadThread(activeProject.id);
-  }, [activeProject?.id, ensureProjectEnvironments, loadThread, loadSessions]);
+    void loadProjectWorkflows(activeProject.id);
+  }, [activeProject?.id, ensureProjectEnvironments, loadThread, loadSessions, loadProjectWorkflows]);
 
   const activeTerminalCount = sessions.filter(
     (item) => item.status === 'running' || item.status === 'starting',
@@ -242,6 +252,7 @@ export function App() {
                     onBrowseDirectory={browseDirectory}
                     onLaunchProjectTerminal={handleLaunchProjectTerminal}
                     onInspectAgentTerminal={(terminalId) => selectTerminal(terminalId)}
+                    onNavigateToSettings={() => setActiveSection('settings')}
                   />
                 )}
 
@@ -271,7 +282,16 @@ export function App() {
                   />
                 )}
 
-                {activeSection === 'tasks' && <PhasePlaceholder />}
+                {activeSection === 'tasks' && (
+                  <WorkflowsView
+                    onOpenFileInWorkspace={async (projectId, relativePath) => {
+                      await selectActiveProject(projectId);
+                      setActiveSection('workspace');
+                      await useProjectStore.getState().openFileTab(relativePath);
+                    }}
+                    onNavigateToSettings={() => setActiveSection('settings')}
+                  />
+                )}
               </div>
 
               {showWorkspaceTerminalDrawer && (

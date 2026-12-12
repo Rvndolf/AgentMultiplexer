@@ -28,6 +28,12 @@ const accountProfileSchema = z.object({
 
 const accountListSchema = z.array(accountProfileSchema);
 
+export interface HeadlessAccountSelectionResult {
+  supported: boolean;
+  envOverrides: Record<string, string>;
+  reason: string;
+}
+
 /**
  * Manages independent AccountProfile records per provider without extracting,
  * decrypting, or centrally storing provider OAuth tokens.
@@ -173,6 +179,42 @@ export class AccountManager {
       }
     }
     return {};
+  }
+
+  /**
+   * Evaluates whether a requested account can be deterministically isolated for
+   * headless task execution without silently falling back to a different account.
+   */
+  evaluateHeadlessAccountSelection(
+    account: AccountProfile | null,
+  ): HeadlessAccountSelectionResult {
+    if (!account) {
+      return {
+        supported: true,
+        envOverrides: {},
+        reason: 'Using CLI-managed default authentication (no specific account requested).',
+      };
+    }
+
+    if (
+      account.providerId === 'opencode' &&
+      account.authMode === 'cli-profile-dir' &&
+      Boolean(account.profilePath)
+    ) {
+      return {
+        supported: true,
+        envOverrides: this.buildProcessEnvOverrides(account),
+        reason: `Using isolated OpenCode XDG profile directories for account "${account.label}".`,
+      };
+    }
+
+    return {
+      supported: false,
+      envOverrides: {},
+      reason:
+        `Headless account isolation is not verified for provider "${account.providerId}" ` +
+        `(authMode="${account.authMode}"). Refusing silent fallback to CLI default.`,
+    };
   }
 
   private async saveAll(next: AccountProfile[]): Promise<void> {

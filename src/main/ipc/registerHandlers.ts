@@ -3,6 +3,7 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import { z } from 'zod';
 import { IPC_CHANNELS } from '@shared/constants/ipc';
 import type { AppInfo } from '@shared/types';
+import type { OrchestrationRuntime } from '../bootstrap/createOrchestrationRuntime';
 import { detectAvailableShells } from '../platform/shellDetector';
 import type { AccountManager } from '../services/agent/accountManager';
 import type { AgentEnvironmentManager } from '../services/agent/agentEnvironmentManager';
@@ -21,6 +22,8 @@ import type { ProjectWatcherService } from '../services/project/projectWatcherSe
 import type { ProjectWorkspaceService } from '../services/project/projectWorkspaceService';
 import type { TerminalManager } from '../services/terminal/terminalManager';
 import { registerAgentHandlers } from './agentHandlers';
+import { registerCoordinatorHandlers } from './coordinatorHandlers';
+import { registerOrchestrationHandlers } from './orchestrationHandlers';
 import { registerProjectHandlers } from './projectHandlers';
 import { registerTerminalHandlers } from './terminalHandlers';
 import { registerWorkspaceCollabHandlers } from './workspaceCollabHandlers';
@@ -41,6 +44,8 @@ export interface IpcDependencies {
   agentEnvironmentManager: AgentEnvironmentManager;
   agentActivityService: AgentActivityService;
   chatSessionService: ChatSessionService;
+  orchestrationRuntime?: OrchestrationRuntime | null;
+  onProjectRemoved?: (projectId: string) => void | Promise<void>;
   getMainWindow: () => BrowserWindow | null;
 }
 
@@ -134,9 +139,10 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     onProjectActivated: (project) => {
       void deps.agentEnvironmentManager.ensureProjectEnvironments(project);
     },
-    onProjectRemoved: (projectId) => {
+    onProjectRemoved: async (projectId) => {
       deps.agentEnvironmentManager.releaseProject(projectId);
       deps.agentActivityService.clearProject(projectId);
+      await deps.onProjectRemoved?.(projectId);
     },
   });
   registerAgentHandlers({
@@ -154,5 +160,23 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     chatSessionService: deps.chatSessionService,
   });
 
-  logger.info('Registered Phase 1, Phase 2, Phase 3A, Phase 3B, and Phase 3C IPC handlers');
+  if (deps.orchestrationRuntime) {
+    registerCoordinatorHandlers({
+      coordinatorRegistry: deps.orchestrationRuntime.coordinatorRegistry,
+      credentialVault: deps.orchestrationRuntime.credentialVault,
+      usageService: deps.orchestrationRuntime.usageService,
+      preferencesService: deps.preferencesService,
+    });
+    registerOrchestrationHandlers({
+      projectWorkspaceService: deps.projectWorkspaceService,
+      roleRegistry: deps.orchestrationRuntime.roleRegistry,
+      workflowManager: deps.orchestrationRuntime.workflowManager,
+      coordinatorAgentService: deps.orchestrationRuntime.coordinatorAgentService,
+      orchestratorService: deps.orchestrationRuntime.orchestratorService,
+      eventBridge: deps.orchestrationRuntime.eventBridge,
+      chatSessionService: deps.chatSessionService,
+    });
+  }
+
+  logger.info('Registered Phase 1, Phase 2, Phase 3A, Phase 3B, Phase 3C, and Phase 4 IPC handlers');
 }

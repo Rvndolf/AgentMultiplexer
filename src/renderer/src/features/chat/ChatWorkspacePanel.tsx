@@ -5,22 +5,31 @@ import {
   CheckCircle2,
   History,
   KeyRound,
+  ListPlus,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
   Send,
+  Settings,
+  Sparkles,
   Trash2,
   User,
 } from 'lucide-react';
 import {
   getEnvironmentSummaryStatus,
   type AgentEnvironmentSlot,
+  type AgentRoleDefinition,
   type ChatMessage,
   type ChatThread,
+  type GeneratedPlanTaskInput,
   type ProjectMetadata,
   type ProviderId,
+  type WorkflowRecord,
+  type WorkflowRoutingPreview,
 } from '@shared/types';
+import { ManualWorkflowModal } from '../orchestration/ManualWorkflowModal';
+import { WorkflowCard, type WorkflowApprovalChoice } from '../orchestration/WorkflowCard';
 
 interface ChatWorkspacePanelProps {
   project: ProjectMetadata;
@@ -40,6 +49,35 @@ interface ChatWorkspacePanelProps {
   onOpenDevTerminals: () => void;
   onRefreshEnvironments?: () => Promise<void>;
   onLaunchProviderLogin?: (providerId: ProviderId) => Promise<void>;
+  // Phase 4 Milestone 5.4 optional orchestration integration
+  workflowsById?: Record<string, WorkflowRecord>;
+  roles?: AgentRoleDefinition[];
+  routingPreviewByWorkflowId?: Record<string, WorkflowRoutingPreview>;
+  coordinatorConfigured?: boolean;
+  isGeneratingDraft?: boolean;
+  busyWorkflowIds?: Record<string, boolean>;
+  onNavigateToSettings?: () => void;
+  onGenerateDraft?: (objective: string) => Promise<boolean>;
+  onCreateManualDraft?: (payload: {
+    title: string;
+    objective: string;
+    summary?: string;
+    tasks: GeneratedPlanTaskInput[];
+  }) => Promise<boolean>;
+  onPreviewRouting?: (workflowId: string) => Promise<void>;
+  onApproveWorkflow?: (workflowId: string, choice: WorkflowApprovalChoice) => Promise<void>;
+  onApproveAndStartWorkflow?: (
+    workflowId: string,
+    choice: WorkflowApprovalChoice,
+  ) => Promise<void>;
+  onStartWorkflow?: (workflowId: string) => Promise<void>;
+  onDiscardDraft?: (workflowId: string) => Promise<void>;
+  onPauseWorkflow?: (workflowId: string) => Promise<void>;
+  onResumeWorkflow?: (workflowId: string) => Promise<void>;
+  onCancelWorkflow?: (workflowId: string) => Promise<void>;
+  onApproveTask?: (workflowId: string, taskId: string) => Promise<void>;
+  onInspectTask?: (workflowId: string, taskId: string) => void;
+  onOpenFile?: (relativePath: string) => void;
 }
 
 function messageStatusBadge(status: ChatMessage['status']): {
@@ -97,11 +135,36 @@ export function ChatWorkspacePanel({
   onOpenDevTerminals,
   onRefreshEnvironments,
   onLaunchProviderLogin,
+  workflowsById = {},
+  roles = [],
+  routingPreviewByWorkflowId = {},
+  coordinatorConfigured = false,
+  isGeneratingDraft = false,
+  busyWorkflowIds = {},
+  onNavigateToSettings,
+  onGenerateDraft,
+  onCreateManualDraft,
+  onPreviewRouting,
+  onApproveWorkflow,
+  onApproveAndStartWorkflow,
+  onStartWorkflow,
+  onDiscardDraft,
+  onPauseWorkflow,
+  onResumeWorkflow,
+  onCancelWorkflow,
+  onApproveTask,
+  onInspectTask,
+  onOpenFile,
 }: ChatWorkspacePanelProps) {
   const [prompt, setPrompt] = useState('');
   const [targetProviderId, setTargetProviderId] = useState<string>('');
+  const [composerMode, setComposerMode] = useState<'chat' | 'plan'>('chat');
+  const [isManualModalOpen, setIsManualModalOpen] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const messageRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const orchestrationAvailable = Boolean(onGenerateDraft || onCreateManualDraft);
+  const effectiveSubmitting = isSubmitting || isGeneratingDraft;
 
   const messages = thread?.messages ?? [];
   const userPrompts = messages.filter((m) => m.role === 'user');
@@ -113,7 +176,17 @@ export function ChatWorkspacePanel({
 
   const submitCurrent = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || isSubmitting) {
+    if (!trimmed || effectiveSubmitting) {
+      return;
+    }
+    if (composerMode === 'plan' && onGenerateDraft) {
+      if (!coordinatorConfigured) {
+        return;
+      }
+      const ok = await onGenerateDraft(trimmed);
+      if (ok) {
+        setPrompt('');
+      }
       return;
     }
     const ok = await onSubmitPrompt(trimmed, targetProviderId || null);
@@ -395,6 +468,40 @@ export function ChatWorkspacePanel({
                           )}
                         </div>
                         <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                        {msg.workflowId && (
+                          workflowsById[msg.workflowId] ? (
+                            <WorkflowCard
+                              workflow={workflowsById[msg.workflowId]!}
+                              routingPreview={routingPreviewByWorkflowId[msg.workflowId] ?? null}
+                              isBusy={Boolean(busyWorkflowIds[msg.workflowId])}
+                              onPreviewRouting={() => onPreviewRouting?.(msg.workflowId!)}
+                              onApproveWorkflow={(choice) =>
+                                onApproveWorkflow?.(msg.workflowId!, choice)
+                              }
+                              onApproveAndStart={
+                                onApproveAndStartWorkflow
+                                  ? (choice) => onApproveAndStartWorkflow(msg.workflowId!, choice)
+                                  : undefined
+                              }
+                              onStartWorkflow={() => onStartWorkflow?.(msg.workflowId!)}
+                              onDiscardDraft={() => onDiscardDraft?.(msg.workflowId!)}
+                              onPauseWorkflow={() => onPauseWorkflow?.(msg.workflowId!)}
+                              onResumeWorkflow={() => onResumeWorkflow?.(msg.workflowId!)}
+                              onCancelWorkflow={() => onCancelWorkflow?.(msg.workflowId!)}
+                              onApproveTask={(taskId) => onApproveTask?.(msg.workflowId!, taskId)}
+                              onInspectTask={
+                                onInspectTask
+                                  ? (taskId) => onInspectTask(msg.workflowId!, taskId)
+                                  : undefined
+                              }
+                              onOpenFile={onOpenFile}
+                            />
+                          ) : (
+                            <div className="mt-2 rounded border border-white/[0.06] bg-[#0b0d10] px-2.5 py-1.5 text-[11px] text-zinc-500">
+                              Workflow draft discarded or unavailable.
+                            </div>
+                          )
+                        )}
                         {(msg.detail || (msg.unauthenticatedProviders && msg.unauthenticatedProviders.length > 0)) && (
                           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-amber-300/90">
                             <span>{msg.detail}</span>
@@ -455,10 +562,86 @@ export function ChatWorkspacePanel({
             className="border-t border-white/[0.06] bg-[#0e1116] px-4 py-3 sm:px-6"
           >
             <div className="mx-auto w-full max-w-4xl rounded-xl border border-white/[0.1] bg-[#0b0d10] p-3 focus-within:border-sky-500/50">
+              {orchestrationAvailable && (
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setComposerMode('plan')}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
+                        composerMode === 'plan'
+                          ? 'bg-sky-500/15 text-sky-200 border border-sky-500/35'
+                          : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200 border border-transparent'
+                      }`}
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Plan Workflow
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setComposerMode('chat')}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium ${
+                        composerMode === 'chat'
+                          ? 'bg-sky-500/15 text-sky-200 border border-sky-500/35'
+                          : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200 border border-transparent'
+                      }`}
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                      Provider Status
+                    </button>
+                  </div>
+
+                  {onCreateManualDraft && (
+                    <button
+                      type="button"
+                      onClick={() => setIsManualModalOpen(true)}
+                      className="inline-flex items-center gap-1 rounded border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.08]"
+                    >
+                      <ListPlus className="h-3 w-3 text-sky-400" />
+                      Manual Workflow
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {composerMode === 'plan' && !coordinatorConfigured && (
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
+                  <span>
+                    Coordinator API key is not configured. Configure Anthropic in Settings for AI
+                    planning, or create a Manual Workflow.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {onNavigateToSettings && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToSettings}
+                        className="inline-flex items-center gap-1 rounded border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30"
+                      >
+                        <Settings className="h-3 w-3" />
+                        Configure Coordinator
+                      </button>
+                    )}
+                    {onCreateManualDraft && (
+                      <button
+                        type="button"
+                        onClick={() => setIsManualModalOpen(true)}
+                        className="rounded border border-white/[0.15] bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-100 hover:bg-white/[0.12]"
+                      >
+                        Create Manual Workflow
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <textarea
                 aria-label="Workspace chat prompt"
                 rows={3}
-                placeholder={`Ask agents to work on ${project.name} (Enter to send, Shift+Enter for newline)...`}
+                placeholder={
+                  composerMode === 'plan'
+                    ? `Describe the objective to plan for ${project.name} (Enter to plan, Shift+Enter for newline)...`
+                    : `Ask agents to work on ${project.name} (Enter to send, Shift+Enter for newline)...`
+                }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={handleKeyDown}
@@ -466,38 +649,65 @@ export function ChatWorkspacePanel({
               />
 
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-                <div className="flex items-center gap-2">
-                  <label htmlFor="chat-target-agent" className="text-[11px] text-zinc-500">
-                    Agent Target
-                  </label>
-                  <select
-                    id="chat-target-agent"
-                    value={targetProviderId}
-                    onChange={(e) => setTargetProviderId(e.target.value)}
-                    className="rounded border border-white/[0.09] bg-[#11141b] px-2 py-1 text-[11px] text-zinc-200 focus:outline-none"
-                  >
-                    <option value="">All Project Agents (Phase 4 Orchestrator Ready)</option>
-                    {environments.map((env) => (
-                      <option key={env.providerId} value={env.providerId}>
-                        {env.displayName} ({env.defaultRoleLabel})
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {composerMode === 'chat' ? (
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="chat-target-agent" className="text-[11px] text-zinc-500">
+                      Agent Target
+                    </label>
+                    <select
+                      id="chat-target-agent"
+                      value={targetProviderId}
+                      onChange={(e) => setTargetProviderId(e.target.value)}
+                      className="rounded border border-white/[0.09] bg-[#11141b] px-2 py-1 text-[11px] text-zinc-200 focus:outline-none"
+                    >
+                      <option value="">All Project Agents (Phase 4 Orchestrator Ready)</option>
+                      {environments.map((env) => (
+                        <option key={env.providerId} value={env.providerId}>
+                          {env.displayName} ({env.defaultRoleLabel})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-zinc-500">
+                    Generates a draft workflow for review and explicit write-task approval.
+                  </div>
+                )}
 
                 <button
                   type="submit"
-                  disabled={!prompt.trim() || isSubmitting}
+                  disabled={
+                    !prompt.trim() ||
+                    effectiveSubmitting ||
+                    (composerMode === 'plan' && !coordinatorConfigured)
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-medium text-zinc-950 transition-colors hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  {isSubmitting ? 'Sending...' : 'Send'}
+                  {composerMode === 'plan'
+                    ? effectiveSubmitting
+                      ? 'Planning...'
+                      : 'Generate Plan'
+                    : effectiveSubmitting
+                      ? 'Sending...'
+                      : 'Send'}
                 </button>
               </div>
             </div>
           </form>
         </div>
       </div>
+
+      {onCreateManualDraft && (
+        <ManualWorkflowModal
+          isOpen={isManualModalOpen}
+          projectName={project.name}
+          roles={roles}
+          isSubmitting={isGeneratingDraft}
+          onClose={() => setIsManualModalOpen(false)}
+          onSubmit={onCreateManualDraft}
+        />
+      )}
     </div>
   );
 }

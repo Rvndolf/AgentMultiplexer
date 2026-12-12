@@ -7,6 +7,7 @@ import type {
   ChatThread,
   ProviderId,
   SubmitChatPromptResult,
+  WorkflowRecord,
 } from '@shared/types';
 import type { AgentActivityService } from '../activity/agentActivityService';
 import type { AgentEnvironmentManager } from '../agent/agentEnvironmentManager';
@@ -25,6 +26,7 @@ const chatMessageSchema = z.object({
   content: z.string(),
   detail: z.string().nullable().optional(),
   unauthenticatedProviders: z.array(z.string()).optional(),
+  workflowId: z.string().uuid().nullable().optional(),
   createdAt: z.string(),
 });
 
@@ -253,6 +255,69 @@ export class ChatSessionService {
       userMessage,
       responseMessage,
     };
+  }
+
+  async appendWorkflowReference(params: {
+    projectId: string;
+    userPrompt?: string;
+    workflow: WorkflowRecord;
+    summaryMessage?: string;
+  }): Promise<ChatThread> {
+    const project = await this.deps.projectWorkspaceService.getProjectOrThrow(params.projectId);
+    const repo = this.getRepository(project.id, project.name);
+    const thread = await repo.load();
+    const now = new Date().toISOString();
+    const addedMessages: ChatMessage[] = [];
+
+    const trimmedPrompt = params.userPrompt?.trim();
+    if (trimmedPrompt) {
+      addedMessages.push({
+        id: crypto.randomUUID(),
+        threadId: thread.id,
+        projectId: project.id,
+        role: 'user',
+        authorLabel: 'You',
+        providerId: null,
+        status: 'completed',
+        content: trimmedPrompt,
+        createdAt: now,
+      });
+    }
+
+    const modeLabel =
+      params.workflow.mode === 'coordinator' ? 'Coordinator Draft' : 'Manual Workflow';
+    const summaryContent =
+      params.summaryMessage?.trim() ||
+      `${modeLabel}: "${params.workflow.title}" (${params.workflow.tasks.length} task(s)). Review and approve below before execution.`;
+
+    addedMessages.push({
+      id: crypto.randomUUID(),
+      threadId: thread.id,
+      projectId: project.id,
+      role: 'agent',
+      authorLabel:
+        params.workflow.mode === 'coordinator' ? 'Coordinator Agent' : 'Workflow Builder',
+      providerId: null,
+      status: 'completed',
+      content: summaryContent,
+      workflowId: params.workflow.id,
+      createdAt: new Date().toISOString(),
+    });
+
+    const nextThread: ChatThread = {
+      ...thread,
+      messages: [...thread.messages, ...addedMessages],
+      updatedAt: addedMessages[addedMessages.length - 1]!.createdAt,
+    };
+    await repo.save(nextThread);
+
+    this.logger.info('Recorded workflow reference in workspace chat', {
+      projectId: project.id,
+      workflowId: params.workflow.id,
+      mode: params.workflow.mode,
+    });
+
+    return { ...nextThread, messages: [...nextThread.messages] };
   }
 
   private buildEnvironmentStatusResponse(

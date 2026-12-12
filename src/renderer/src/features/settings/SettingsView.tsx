@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { FolderOpen, RotateCcw, Save } from 'lucide-react';
 import type { AppPreferences, AppPreferencesPatch } from '@shared/types';
+import { CoordinatorSettingsSection } from './CoordinatorSettingsSection';
 
 interface SettingsViewProps {
   preferences: AppPreferences | null;
@@ -23,6 +24,22 @@ interface SettingsFormState {
   mcpArgsText: string;
   mcpRequirePermission: boolean;
   mcpHeadless: boolean;
+  coordinatorModelId: string;
+  coordinatorTimeoutMs: number;
+  coordinatorMaxRetries: number;
+  orchMaxConcurrency: number;
+  orchDefaultMaxRetries: number;
+  orchDefaultTimeoutMs: number;
+  orchRequireApprovalBeforeRun: boolean;
+  orchAllowOpenCodeAutoApprove: boolean;
+  orchAutoResumeWorkflows: boolean;
+}
+
+function clampInt(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.round(value)));
 }
 
 function toFormState(preferences: AppPreferences): SettingsFormState {
@@ -39,6 +56,15 @@ function toFormState(preferences: AppPreferences): SettingsFormState {
     mcpArgsText: preferences.playwrightMcp.args.join(' '),
     mcpRequirePermission: preferences.playwrightMcp.requireExplicitTaskPermission,
     mcpHeadless: preferences.playwrightMcp.headless,
+    coordinatorModelId: preferences.coordinator?.modelId ?? 'claude-sonnet-4-5',
+    coordinatorTimeoutMs: preferences.coordinator?.timeoutMs ?? 60000,
+    coordinatorMaxRetries: preferences.coordinator?.maxRetries ?? 2,
+    orchMaxConcurrency: preferences.orchestration?.maxConcurrency ?? 2,
+    orchDefaultMaxRetries: preferences.orchestration?.defaultMaxRetries ?? 2,
+    orchDefaultTimeoutMs: preferences.orchestration?.defaultTimeoutMs ?? 300000,
+    orchRequireApprovalBeforeRun: preferences.orchestration?.requireApprovalBeforeRun ?? true,
+    orchAllowOpenCodeAutoApprove: preferences.orchestration?.allowOpenCodeAutoApprove ?? false,
+    orchAutoResumeWorkflows: preferences.orchestration?.autoResumeWorkflows ?? false,
   };
 }
 
@@ -102,11 +128,34 @@ export function SettingsView({
         requireExplicitTaskPermission: form.mcpRequirePermission,
         headless: form.mcpHeadless,
       },
+      coordinator: {
+        providerId: preferences.coordinator?.providerId ?? 'anthropic',
+        modelId: form.coordinatorModelId.trim() || 'claude-sonnet-4-5',
+        timeoutMs: clampInt(Number(form.coordinatorTimeoutMs), 5000, 600000, 60000),
+        maxRetries: clampInt(Number(form.coordinatorMaxRetries), 0, 5, 2),
+        ...(preferences.coordinator?.pricingOverrides
+          ? { pricingOverrides: preferences.coordinator.pricingOverrides }
+          : {}),
+      },
+      orchestration: {
+        maxConcurrency: clampInt(Number(form.orchMaxConcurrency), 1, 8, 2),
+        maxConcurrentWriteTasks: 1,
+        defaultMaxRetries: clampInt(Number(form.orchDefaultMaxRetries), 0, 5, 2),
+        defaultTimeoutMs: clampInt(Number(form.orchDefaultTimeoutMs), 10000, 1800000, 300000),
+        requireApprovalBeforeRun: form.orchRequireApprovalBeforeRun,
+        allowOpenCodeAutoApprove: form.orchAllowOpenCodeAutoApprove,
+        autoResumeWorkflows: form.orchAutoResumeWorkflows,
+      },
     });
   };
 
   return (
-    <form onSubmit={(event) => void handleSubmit(event)} className="mx-auto max-w-3xl space-y-5">
+    <div className="mx-auto max-w-3xl space-y-5">
+      <CoordinatorSettingsSection
+        providerId={preferences.coordinator?.providerId ?? 'anthropic'}
+      />
+
+      <form onSubmit={(event) => void handleSubmit(event)} className="space-y-5">
       <section className="rounded-lg border border-white/[0.07] bg-[#11141b] p-4">
         <h2 className="border-b border-white/[0.06] pb-2.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
           Workspace & Agent CLI
@@ -309,6 +358,167 @@ export function SettingsView({
         </div>
       </section>
 
+      <section className="rounded-lg border border-white/[0.07] bg-[#11141b] p-4">
+        <h2 className="border-b border-white/[0.06] pb-2.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+          Coordinator & Orchestration Defaults
+        </h2>
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label htmlFor="coordinatorModelId" className="block text-xs font-medium text-zinc-300">
+              Coordinator Model ID
+            </label>
+            <input
+              id="coordinatorModelId"
+              type="text"
+              maxLength={128}
+              value={form.coordinatorModelId}
+              onChange={(event) =>
+                setForm({ ...form, coordinatorModelId: event.target.value })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="coordinatorTimeoutMs"
+              className="block text-xs font-medium text-zinc-300"
+            >
+              Coordinator Timeout (ms, 5000–600000)
+            </label>
+            <input
+              id="coordinatorTimeoutMs"
+              type="number"
+              min={5000}
+              max={600000}
+              step={1000}
+              value={form.coordinatorTimeoutMs}
+              onChange={(event) =>
+                setForm({ ...form, coordinatorTimeoutMs: Number(event.target.value) || 60000 })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="coordinatorMaxRetries"
+              className="block text-xs font-medium text-zinc-300"
+            >
+              Coordinator Retries (0–5)
+            </label>
+            <input
+              id="coordinatorMaxRetries"
+              type="number"
+              min={0}
+              max={5}
+              value={form.coordinatorMaxRetries}
+              onChange={(event) =>
+                setForm({ ...form, coordinatorMaxRetries: Number(event.target.value) || 0 })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="orchMaxConcurrency"
+              className="block text-xs font-medium text-zinc-300"
+            >
+              Max Parallel Tasks (1–8, write tasks locked to 1)
+            </label>
+            <input
+              id="orchMaxConcurrency"
+              type="number"
+              min={1}
+              max={8}
+              value={form.orchMaxConcurrency}
+              onChange={(event) =>
+                setForm({ ...form, orchMaxConcurrency: Number(event.target.value) || 2 })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="orchDefaultMaxRetries"
+              className="block text-xs font-medium text-zinc-300"
+            >
+              Default Task Retries (0–5)
+            </label>
+            <input
+              id="orchDefaultMaxRetries"
+              type="number"
+              min={0}
+              max={5}
+              value={form.orchDefaultMaxRetries}
+              onChange={(event) =>
+                setForm({ ...form, orchDefaultMaxRetries: Number(event.target.value) || 0 })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="orchDefaultTimeoutMs"
+              className="block text-xs font-medium text-zinc-300"
+            >
+              Task Timeout (ms, 10000–1800000)
+            </label>
+            <input
+              id="orchDefaultTimeoutMs"
+              type="number"
+              min={10000}
+              max={1800000}
+              step={5000}
+              value={form.orchDefaultTimeoutMs}
+              onChange={(event) =>
+                setForm({ ...form, orchDefaultTimeoutMs: Number(event.target.value) || 300000 })
+              }
+              className="mt-1.5 w-full rounded-md border border-white/[0.09] bg-[#0b0d10] px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-2">
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={form.orchRequireApprovalBeforeRun}
+              onChange={(event) =>
+                setForm({ ...form, orchRequireApprovalBeforeRun: event.target.checked })
+              }
+              className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0d10] accent-sky-500"
+            />
+            Require workflow approval before execution
+          </label>
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={form.orchAllowOpenCodeAutoApprove}
+              onChange={(event) =>
+                setForm({ ...form, orchAllowOpenCodeAutoApprove: event.target.checked })
+              }
+              className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0d10] accent-sky-500"
+            />
+            Allow OpenCode --auto for explicitly approved write tasks
+          </label>
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={form.orchAutoResumeWorkflows}
+              onChange={(event) =>
+                setForm({ ...form, orchAutoResumeWorkflows: event.target.checked })
+              }
+              className="h-3.5 w-3.5 rounded border-white/20 bg-[#0b0d10] accent-sky-500"
+            />
+            Auto-resume interrupted workflows on startup (never auto-approves write tasks)
+          </label>
+        </div>
+      </section>
+
       <div className="flex items-center justify-between border-t border-white/[0.06] pt-3">
         <div className="text-xs text-zinc-500">
           {savedMessage ? (
@@ -337,6 +547,7 @@ export function SettingsView({
           </button>
         </div>
       </div>
-    </form>
+      </form>
+    </div>
   );
 }

@@ -1,5 +1,9 @@
 import { z } from 'zod';
 import type { IpcResult } from '@shared/types';
+import { CoordinatorError } from '../services/coordinator/coordinatorProvider';
+import { scrubSensitiveStrings } from '../services/logging/logger';
+import { InvalidWorkflowTransitionError } from '../services/orchestration/workflowManager';
+import { CredentialStorageUnavailableError } from '../services/security/credentialVaultService';
 
 export function ipcOk<T>(data: T): IpcResult<T> {
   return { ok: true, data };
@@ -10,10 +14,23 @@ export function ipcErr(code: string, message: string, details?: string): IpcResu
     ok: false,
     error: {
       code,
-      message,
-      ...(details ? { details } : {}),
+      message: scrubSensitiveStrings(message),
+      ...(details ? { details: scrubSensitiveStrings(details) } : {}),
     },
   };
+}
+
+function mapHandlerErrorCode(error: unknown): string {
+  if (error instanceof CoordinatorError) {
+    return error.code;
+  }
+  if (error instanceof CredentialStorageUnavailableError) {
+    return 'STORAGE_UNAVAILABLE';
+  }
+  if (error instanceof InvalidWorkflowTransitionError) {
+    return 'INVALID_WORKFLOW_TRANSITION';
+  }
+  return 'IPC_HANDLER_ERROR';
 }
 
 export async function runValidatedIpc<TInput, TOutput>(
@@ -35,7 +52,7 @@ export async function runValidatedIpc<TInput, TOutput>(
     return ipcOk(result);
   } catch (error) {
     return ipcErr(
-      'IPC_HANDLER_ERROR',
+      mapHandlerErrorCode(error),
       error instanceof Error ? error.message : 'Unexpected IPC error.',
     );
   }

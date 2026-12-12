@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   FileCode2,
   FolderOpen,
@@ -13,10 +13,14 @@ import {
 import type { FileTreeNode, ProviderId } from '@shared/types';
 import { useActivityStore } from '../../stores/useActivityStore';
 import { useChatStore } from '../../stores/useChatStore';
+import { useCoordinatorStore } from '../../stores/useCoordinatorStore';
+import { useOrchestrationStore } from '../../stores/useOrchestrationStore';
 import { useProjectStore, type WorkspaceViewerTab } from '../../stores/useProjectStore';
 import { useTerminalStore } from '../../stores/useTerminalStore';
 import { AgentActivityOverlay } from '../activity/AgentActivityOverlay';
 import { ChatWorkspacePanel } from '../chat/ChatWorkspacePanel';
+import { StartupRecoveryBanner } from '../orchestration/StartupRecoveryBanner';
+import { TaskDetailPanel } from '../orchestration/TaskDetailPanel';
 import { CodeViewer } from './CodeViewer';
 import { DiffViewer } from './DiffViewer';
 import { FileTreePanel } from './FileTreePanel';
@@ -26,12 +30,14 @@ interface ProjectWorkspaceViewProps {
   onBrowseDirectory: (defaultPath?: string) => Promise<string | null>;
   onLaunchProjectTerminal: (projectId: string, rootPath: string) => Promise<void>;
   onInspectAgentTerminal?: (terminalId: string) => void;
+  onNavigateToSettings?: () => void;
 }
 
 export function ProjectWorkspaceView({
   onBrowseDirectory,
   onLaunchProjectTerminal,
   onInspectAgentTerminal,
+  onNavigateToSettings,
 }: ProjectWorkspaceViewProps) {
   const {
     projects,
@@ -70,6 +76,14 @@ export function ProjectWorkspaceView({
 
   const [pendingCloseTab, setPendingCloseTab] = useState<WorkspaceViewerTab | null>(null);
   const [pendingDeleteNode, setPendingDeleteNode] = useState<FileTreeNode | null>(null);
+  const [inspectedTask, setInspectedTask] = useState<{
+    workflowId: string;
+    taskId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setInspectedTask(null);
+  }, [activeProjectId]);
 
   const handleRequestCloseTab = (tab: WorkspaceViewerTab) => {
     if (tab.kind === 'file' && tab.isDirty) {
@@ -105,9 +119,47 @@ export function ProjectWorkspaceView({
     error: chatError,
     clearError: clearChatError,
     toggleHistoryCollapsed,
+    loadThread,
     submitPrompt,
     clearThread,
   } = useChatStore();
+
+  const coordinatorStatus = useCoordinatorStore((s) => s.status);
+  const {
+    workflowsById,
+    roles,
+    routingPreviewByWorkflowId,
+    executionEventsByTaskKey,
+    truncatedEventsByTaskKey,
+    recoverySummary,
+    recoveryBannerDismissed,
+    isGeneratingDraft,
+    busyWorkflowIds,
+    error: orchestrationError,
+    clearError: clearOrchestrationError,
+    dismissRecoveryBanner,
+    generateDraft,
+    createManualDraft,
+    previewRouting,
+    approveWorkflow,
+    discardDraft,
+    approveTask,
+    startWorkflow,
+    pauseWorkflow,
+    resumeWorkflow,
+    cancelWorkflow,
+    cancelTask,
+    retryTask,
+    resumeRevisionTask,
+  } = useOrchestrationStore();
+
+  const inspectedWorkflow = inspectedTask
+    ? (workflowsById[inspectedTask.workflowId] ?? null)
+    : null;
+  const inspectedTaskRecord =
+    inspectedWorkflow && inspectedTask
+      ? (inspectedWorkflow.tasks.find((t) => t.id === inspectedTask.taskId) ?? null)
+      : null;
 
   const projectActivities = activeProject
     ? activityEntries.filter((e) => e.projectId === activeProject.id)
@@ -395,36 +447,177 @@ export function ProjectWorkspaceView({
               </div>
             )}
 
-            <div className="min-h-0 flex-1">
-              <ChatWorkspacePanel
-                project={activeProject}
-                projects={projects}
-                thread={projectThread}
-                environments={projectEnvironments}
-                isHistoryCollapsed={isHistoryCollapsed}
-                isLoading={isChatLoading}
-                isSubmitting={isChatSubmitting}
-                isRefreshingEnvironments={isLoadingEnvironments}
-                error={chatError}
-                onClearError={clearChatError}
-                onToggleHistory={toggleHistoryCollapsed}
-                onSelectProject={(projectId) => selectActiveProject(projectId)}
-                onSubmitPrompt={(promptText, provider) =>
-                  submitPrompt(activeProject.id, promptText, provider)
-                }
-                onClearThread={() => clearThread(activeProject.id)}
-                onOpenDevTerminals={() => setBottomTerminalOpen(true)}
-                onRefreshEnvironments={async () => {
-                  await refreshProjectEnvironments(activeProject.id);
-                  await loadSessions();
-                }}
-                onLaunchProviderLogin={async (providerId: ProviderId) => {
-                  const session = await launchProviderLogin(activeProject.id, providerId);
-                  if (session) {
-                    setBottomTerminalOpen(true);
-                  }
-                }}
-              />
+            <div className="flex min-h-0 flex-1 flex-col">
+              {recoverySummary && !recoveryBannerDismissed && (
+                <div className="border-b border-white/[0.06] px-4 py-2">
+                  <StartupRecoveryBanner
+                    summary={recoverySummary}
+                    dismissed={recoveryBannerDismissed}
+                    projectIdFilter={activeProject.id}
+                    onResumeWorkflow={async (pid, wfId) => {
+                      await resumeWorkflow(pid, wfId);
+                    }}
+                    onDismiss={dismissRecoveryBanner}
+                  />
+                </div>
+              )}
+
+              <div className="flex min-h-0 flex-1">
+                <div className="min-w-0 flex-1">
+                  <ChatWorkspacePanel
+                    project={activeProject}
+                    projects={projects}
+                    thread={projectThread}
+                    environments={projectEnvironments}
+                    isHistoryCollapsed={isHistoryCollapsed}
+                    isLoading={isChatLoading}
+                    isSubmitting={isChatSubmitting}
+                    isRefreshingEnvironments={isLoadingEnvironments}
+                    error={chatError ?? orchestrationError}
+                    onClearError={() => {
+                      clearChatError();
+                      clearOrchestrationError();
+                    }}
+                    onToggleHistory={toggleHistoryCollapsed}
+                    onSelectProject={(projectId) => selectActiveProject(projectId)}
+                    onSubmitPrompt={(promptText, provider) =>
+                      submitPrompt(activeProject.id, promptText, provider)
+                    }
+                    onClearThread={() => clearThread(activeProject.id)}
+                    onOpenDevTerminals={() => setBottomTerminalOpen(true)}
+                    onRefreshEnvironments={async () => {
+                      await refreshProjectEnvironments(activeProject.id);
+                      await loadSessions();
+                    }}
+                    onLaunchProviderLogin={async (providerId: ProviderId) => {
+                      const session = await launchProviderLogin(activeProject.id, providerId);
+                      if (session) {
+                        setBottomTerminalOpen(true);
+                      }
+                    }}
+                    workflowsById={workflowsById}
+                    roles={roles}
+                    routingPreviewByWorkflowId={routingPreviewByWorkflowId}
+                    coordinatorConfigured={Boolean(coordinatorStatus?.credential.configured)}
+                    isGeneratingDraft={isGeneratingDraft}
+                    busyWorkflowIds={busyWorkflowIds}
+                    onNavigateToSettings={onNavigateToSettings}
+                    onGenerateDraft={async (objective) => {
+                      const draft = await generateDraft({
+                        projectId: activeProject.id,
+                        objective,
+                        recordInChat: true,
+                      });
+                      if (draft) {
+                        await loadThread(activeProject.id);
+                        return true;
+                      }
+                      return false;
+                    }}
+                    onCreateManualDraft={async (payload) => {
+                      const draft = await createManualDraft({
+                        projectId: activeProject.id,
+                        title: payload.title,
+                        objective: payload.objective,
+                        summary: payload.summary,
+                        tasks: payload.tasks,
+                        recordInChat: true,
+                      });
+                      if (draft) {
+                        await loadThread(activeProject.id);
+                        return true;
+                      }
+                      return false;
+                    }}
+                    onPreviewRouting={async (workflowId) => {
+                      await previewRouting(activeProject.id, workflowId);
+                    }}
+                    onApproveWorkflow={async (workflowId, choice) => {
+                      await approveWorkflow({
+                        projectId: activeProject.id,
+                        workflowId,
+                        allowWriteActions: choice.allowWriteActions,
+                        approveWriteTaskIds: choice.approveWriteTaskIds,
+                      });
+                    }}
+                    onApproveAndStartWorkflow={async (workflowId, choice) => {
+                      const approved = await approveWorkflow({
+                        projectId: activeProject.id,
+                        workflowId,
+                        allowWriteActions: choice.allowWriteActions,
+                        approveWriteTaskIds: choice.approveWriteTaskIds,
+                      });
+                      if (approved) {
+                        await startWorkflow(activeProject.id, workflowId);
+                      }
+                    }}
+                    onStartWorkflow={async (workflowId) => {
+                      await startWorkflow(activeProject.id, workflowId);
+                    }}
+                    onDiscardDraft={async (workflowId) => {
+                      if (inspectedTask?.workflowId === workflowId) {
+                        setInspectedTask(null);
+                      }
+                      await discardDraft(activeProject.id, workflowId);
+                    }}
+                    onPauseWorkflow={async (workflowId) => {
+                      await pauseWorkflow(activeProject.id, workflowId);
+                    }}
+                    onResumeWorkflow={async (workflowId) => {
+                      await resumeWorkflow(activeProject.id, workflowId);
+                    }}
+                    onCancelWorkflow={async (workflowId) => {
+                      await cancelWorkflow(activeProject.id, workflowId);
+                    }}
+                    onApproveTask={async (workflowId, taskId) => {
+                      await approveTask(activeProject.id, workflowId, taskId);
+                    }}
+                    onInspectTask={(workflowId, taskId) =>
+                      setInspectedTask({ workflowId, taskId })
+                    }
+                    onOpenFile={(relativePath) => void openFileTab(relativePath)}
+                  />
+                </div>
+
+                {inspectedWorkflow && inspectedTaskRecord && (
+                  <aside className="w-[360px] shrink-0 border-l border-white/[0.08] p-2.5 lg:w-[420px]">
+                    <TaskDetailPanel
+                      workflow={inspectedWorkflow}
+                      task={inspectedTaskRecord}
+                      executionEvents={
+                        executionEventsByTaskKey[
+                          `${inspectedWorkflow.id}::${inspectedTaskRecord.id}`
+                        ] ?? []
+                      }
+                      truncatedEventsCount={
+                        truncatedEventsByTaskKey[
+                          `${inspectedWorkflow.id}::${inspectedTaskRecord.id}`
+                        ] ?? 0
+                      }
+                      isBusy={Boolean(busyWorkflowIds[inspectedWorkflow.id])}
+                      onClose={() => setInspectedTask(null)}
+                      onApproveTask={async (tid) => {
+                        await approveTask(inspectedWorkflow.projectId, inspectedWorkflow.id, tid);
+                      }}
+                      onCancelTask={async (tid) => {
+                        await cancelTask(inspectedWorkflow.projectId, inspectedWorkflow.id, tid);
+                      }}
+                      onRetryTask={async (tid) => {
+                        await retryTask(inspectedWorkflow.projectId, inspectedWorkflow.id, tid);
+                      }}
+                      onResumeRevisionTask={async (tid, feedback) => {
+                        await resumeRevisionTask(
+                          inspectedWorkflow.projectId,
+                          inspectedWorkflow.id,
+                          tid,
+                          feedback,
+                        );
+                      }}
+                      onOpenFile={(relPath) => void openFileTab(relPath)}
+                    />
+                  </aside>
+                )}
+              </div>
             </div>
           </section>
         </div>

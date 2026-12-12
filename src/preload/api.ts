@@ -6,18 +6,27 @@ import type {
   AgentActivityEntry,
   AgentEnvironmentSlot,
   AgentMultiplexerApi,
+  AgentRoleDefinition,
   AppInfo,
   AppPreferences,
   AppPreferencesPatch,
+  ApproveWorkflowRequest,
+  CancelTaskRequest,
   ChatThread,
   ConversationRecord,
+  CoordinatorAvailability,
+  CoordinatorProviderId,
+  CoordinatorStatusSnapshot,
+  CoordinatorUsageSummary,
   CreateAccountProfileInput,
   CreateEntryRequest,
   CreateEntryResult,
+  CreateManualDraftWorkflowRequest,
   CreateTerminalRequest,
   DeleteEntryRequest,
   DetectedShellOption,
   DiscoveredNativeConversation,
+  GenerateDraftWorkflowRequest,
   GitDiffRequest,
   GitDiffResult,
   GitWorkingTreeStatus,
@@ -25,6 +34,7 @@ import type {
   LaunchProviderTerminalRequest,
   ListDirectoryRequest,
   ListDirectoryResult,
+  OrchestrationExecutionEventBatch,
   ProjectMetadata,
   ProjectRegistryState,
   ProviderId,
@@ -36,14 +46,23 @@ import type {
   RenameTerminalRequest,
   ResizeTerminalRequest,
   ResumeConversationRequest,
+  ResumeRevisionTaskRequest,
+  RetryTaskRequest,
+  SetCoordinatorApiKeyRequest,
+  StartupRecoverySummary,
   SubmitChatPromptRequest,
   SubmitChatPromptResult,
+  TaskScopeRequest,
   TerminalDataEvent,
   TerminalExitEvent,
   TerminalSession,
   TerminalStatusEvent,
   UnsubscribeFn,
   UpdateAccountProfileInput,
+  WorkflowActionReasonRequest,
+  WorkflowRecord,
+  WorkflowRoutingPreview,
+  WorkflowScopeRequest,
   WorkspaceChangedEvent,
   WorkspaceGitStatusResult,
   WriteFileRequest,
@@ -247,6 +266,96 @@ export function createAgentMultiplexerApi(): AgentMultiplexerApi {
       },
       clearThread(projectId: string): Promise<IpcResult<ChatThread>> {
         return ipcRenderer.invoke(IPC_CHANNELS.CHAT_CLEAR_THREAD, projectId);
+      },
+    },
+    coordinator: {
+      getStatus(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorStatusSnapshot>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_GET_STATUS, providerId);
+      },
+      setApiKey(request: SetCoordinatorApiKeyRequest): Promise<IpcResult<CoordinatorStatusSnapshot>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_SET_API_KEY, request);
+      },
+      removeApiKey(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorStatusSnapshot>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_REMOVE_API_KEY, providerId);
+      },
+      testConnection(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorAvailability>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_TEST_CONNECTION, providerId);
+      },
+      getUsageSummary(providerId?: CoordinatorProviderId): Promise<IpcResult<CoordinatorUsageSummary>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_GET_USAGE_SUMMARY, providerId);
+      },
+      resetUsage(): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.COORDINATOR_RESET_USAGE);
+      },
+    },
+    orchestration: {
+      listRoles(): Promise<IpcResult<AgentRoleDefinition[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_LIST_ROLES);
+      },
+      getRecoverySummary(): Promise<IpcResult<StartupRecoverySummary | null>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_GET_RECOVERY_SUMMARY);
+      },
+      listWorkflows(projectId: string): Promise<IpcResult<WorkflowRecord[]>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_LIST_WORKFLOWS, projectId);
+      },
+      getWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_GET_WORKFLOW, request);
+      },
+      generateDraft(request: GenerateDraftWorkflowRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_GENERATE_DRAFT, request);
+      },
+      createManualDraft(
+        request: CreateManualDraftWorkflowRequest,
+      ): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_CREATE_MANUAL_DRAFT, request);
+      },
+      previewRouting(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRoutingPreview>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_PREVIEW_ROUTING, request);
+      },
+      approveWorkflow(request: ApproveWorkflowRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_APPROVE_WORKFLOW, request);
+      },
+      discardDraft(request: WorkflowScopeRequest): Promise<IpcResult<void>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_DISCARD_DRAFT, request);
+      },
+      approveTask(request: TaskScopeRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_APPROVE_TASK, request);
+      },
+      startWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_START_WORKFLOW, request);
+      },
+      pauseWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_PAUSE_WORKFLOW, request);
+      },
+      resumeWorkflow(request: WorkflowScopeRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_RESUME_WORKFLOW, request);
+      },
+      cancelWorkflow(request: WorkflowActionReasonRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_CANCEL_WORKFLOW, request);
+      },
+      cancelTask(request: CancelTaskRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_CANCEL_TASK, request);
+      },
+      retryTask(request: RetryTaskRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_RETRY_TASK, request);
+      },
+      resumeRevisionTask(request: ResumeRevisionTaskRequest): Promise<IpcResult<WorkflowRecord>> {
+        return ipcRenderer.invoke(IPC_CHANNELS.ORCHESTRATION_RESUME_REVISION_TASK, request);
+      },
+      onWorkflowUpdated(listener: (workflow: WorkflowRecord) => void): UnsubscribeFn {
+        return subscribe<WorkflowRecord>(IPC_CHANNELS.ORCHESTRATION_WORKFLOW_UPDATED, listener);
+      },
+      onExecutionEvent(listener: (batch: OrchestrationExecutionEventBatch) => void): UnsubscribeFn {
+        return subscribe<OrchestrationExecutionEventBatch>(
+          IPC_CHANNELS.ORCHESTRATION_EXECUTION_EVENT,
+          listener,
+        );
+      },
+      onRecoverySummary(listener: (summary: StartupRecoverySummary) => void): UnsubscribeFn {
+        return subscribe<StartupRecoverySummary>(
+          IPC_CHANNELS.ORCHESTRATION_RECOVERY_SUMMARY,
+          listener,
+        );
       },
     },
   };

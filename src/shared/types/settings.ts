@@ -1,3 +1,6 @@
+import type { CoordinatorPreferences } from './coordinator';
+import type { OrchestrationPreferences } from './orchestration';
+
 export interface TerminalPreferences {
   defaultShell: string;
   fontSize: number;
@@ -29,6 +32,8 @@ export interface AppPreferences {
   antigravityCliPath: string;
   playwrightMcp: PlaywrightMcpConfig;
   sidebarCollapsed?: boolean;
+  coordinator?: CoordinatorPreferences;
+  orchestration?: OrchestrationPreferences;
   updatedAt: string;
 }
 
@@ -38,6 +43,8 @@ export type AppPreferencesPatch = Partial<{
   antigravityCliPath: string;
   playwrightMcp: Partial<PlaywrightMcpConfig>;
   sidebarCollapsed: boolean;
+  coordinator: CoordinatorPreferences;
+  orchestration: OrchestrationPreferences;
 }>;
 
 /**

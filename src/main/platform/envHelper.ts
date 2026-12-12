@@ -114,3 +114,41 @@ export function mergeTerminalEnv(
 
   return env;
 }
+
+/**
+ * Builds a clean, non-interactive environment for headless CLI child processes.
+ * Avoids forcing PTY color/terminal variables while augmenting PATH and preserving
+ * Windows case-insensitive environment key semantics.
+ */
+export function buildHeadlessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  overrides: Record<string, string> = {},
+  platform: NodeJS.Platform = process.platform,
+  extraPathDirs: string[] = [],
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value === 'string') {
+      env[key] = value;
+    }
+  }
+
+  if (extraPathDirs.length > 0) {
+    appendMissingPathDirs(env, extraPathDirs, platform);
+  }
+
+  setEnvValue(env, 'NO_COLOR', '1', platform);
+  setEnvValue(env, 'CI', '1', platform);
+
+  if (platform === 'win32') {
+    if (!getEnvValue(env, 'PYTHONIOENCODING', platform)) {
+      setEnvValue(env, 'PYTHONIOENCODING', 'utf-8', platform);
+    }
+  }
+
+  for (const [key, value] of Object.entries(overrides)) {
+    setEnvValue(env, key, value, platform);
+  }
+
+  return env;
+}

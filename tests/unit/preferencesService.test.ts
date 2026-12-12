@@ -61,4 +61,26 @@ describe('PreferencesService', () => {
       service.update({ terminal: { fontSize: 99 } }),
     ).rejects.toThrow();
   });
+
+  it('defaults orchestration.autoResumeWorkflows to false and persists explicit updates', async () => {
+    const dir = await createTempDir();
+    const service = PreferencesService.createFromDirectory(dir);
+    const initial = await service.get();
+    expect(initial.orchestration?.autoResumeWorkflows).toBe(false);
+
+    await service.update({
+      orchestration: {
+        maxConcurrency: 2,
+        maxConcurrentWriteTasks: 1,
+        defaultMaxRetries: 2,
+        defaultTimeoutMs: 300000,
+        requireApprovalBeforeRun: true,
+        allowOpenCodeAutoApprove: false,
+        autoResumeWorkflows: true,
+      },
+    });
+
+    const reloaded = await PreferencesService.createFromDirectory(dir).get();
+    expect(reloaded.orchestration?.autoResumeWorkflows).toBe(true);
+  });
 });

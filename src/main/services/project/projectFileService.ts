@@ -634,6 +634,59 @@ export class ProjectFileService {
     }
   }
 
+  /**
+   * Checks whether a project-relative path is excluded by default ignore rules
+   * or any applicable `.gitignore` file. Re-throws confinement/traversal errors.
+   */
+  async isIgnoredRelativePath(projectRoot: string, relativePath: string): Promise<boolean> {
+    if (!relativePath.trim()) {
+      return false;
+    }
+
+    let confined: { realRoot: string; realTarget: string; normalizedRelative: string };
+    try {
+      confined = await this.resolveConfinedPath(projectRoot, relativePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+
+    const { realRoot, normalizedRelative } = confined;
+    if (!normalizedRelative) {
+      return false;
+    }
+
+    const segments = normalizedRelative.split('/');
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const seg = segments[i]!;
+      if (seg === '.git' || DEFAULT_EXCLUDED_DIRS.has(seg)) {
+        return true;
+      }
+    }
+
+    const baseName = segments[segments.length - 1]!;
+    if (DEFAULT_EXCLUDED_FILES.has(baseName)) {
+      return true;
+    }
+
+    const parentDir = path.posix.dirname(normalizedRelative);
+    const normalizedParent = parentDir === '.' ? '' : parentDir;
+    const matcher = await this.getIgnoreMatcher(realRoot, normalizedParent);
+
+    let prefix = '';
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      prefix = prefix ? `${prefix}/${segments[i]!}` : segments[i]!;
+      if (matcher.ignores(`${prefix}/`)) {
+        return true;
+      }
+    }
+
+    return matcher.ignores(normalizedRelative);
+  }
+
   private async getIgnoreMatcher(realRoot: string, relativeDir: string): Promise<Ignore> {
     const cacheKey = `${realRoot}::${relativeDir}`;
     const cached = this.ignoreCache.get(cacheKey);
